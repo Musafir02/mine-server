@@ -81,7 +81,8 @@ Ops ke liye `config/permissions.json`:
 
 - **Session max ~5.5 ghante.** Har run ke baad naya run start karna padega. Discord bot Phase 4 me `/start` `/stop` karega.
 - **World cache me hai.** 7 din tak server na chalao toh cache evict ho sakta hai. Phase 2 me R2 backup aayega.
-- **Version lock:** phone aur BDS ka version same hona chahiye. Phone update hua toh `.github/workflows/server.yml` me `BDS_VERSION` + `BDS_URL` update karo. Preview/beta client stable BDS se connect nahi hoga.
+- **Version lock:** phone aur BDS ka version same hona chahiye. Phone update hua toh naya BDS release asset upload karke `.github/workflows/server.yml` me `BDS_VERSION` + `BDS_URL` update karo. Preview/beta client stable BDS se connect nahi hoga.
+- **BDS source:** server zip repo ke GitHub Release (`bds-1.26.66.1`) me mirror hai, kyunki minecraft.net se runner download reliable nahi tha. Workflow us zip ko Actions cache bhi karta hai, taaki har run pe download na ho.
 - **Public repo:** logs aur artifacts public hain. Secrets print mat karo. playit address bhi public artifact me aa sakta hai.
 - **GitHub ToS:** Actions game server hosting ke liye nahi bana hai. Account suspension ka risk hai — apna risk hai.
 

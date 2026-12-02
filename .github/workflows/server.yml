@@ -17,7 +17,9 @@ concurrency:
 
 env:
   BDS_VERSION: "1.26.66.1"
-  BDS_URL: "https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-1.26.66.1.zip"
+  # Official source: https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-1.26.66.1.zip
+  # Mirrored as a GitHub Release asset because minecraft.net downloads are unreliable from runners.
+  BDS_URL: "https://github.com/Musafir02/mine-server/releases/download/bds-1.26.66.1/bedrock-server-1.26.66.1.zip"
 
 jobs:
   bedrock:
@@ -26,9 +28,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Restore BDS package
+        id: bds-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: bds.zip
+          key: bds-${{ env.BDS_VERSION }}
+
       - name: Download BDS ${{ env.BDS_VERSION }}
+        if: steps.bds-cache.outputs.cache-hit != 'true'
         run: |
           curl -fL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors "$BDS_URL" -o bds.zip
+          unzip -tq bds.zip >/dev/null
+
+      - name: Save BDS package
+        if: steps.bds-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: bds.zip
+          key: bds-${{ env.BDS_VERSION }}
+
+      - name: Extract BDS
+        run: |
           mkdir -p server
           unzip -q bds.zip -d server
           chmod +x server/bedrock_server
