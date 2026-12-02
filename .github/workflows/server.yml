@@ -335,23 +335,10 @@ jobs:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
           BACKUP_PAT: ${{ secrets.BACKUP_PAT }}
           BACKUP_EVERY_MINUTES: "10"
+          IDLE_MINUTES: "20"
         run: |
           set -uo pipefail
           mkdir -p logs
-
-          publish_status() {
-            local state="$1"
-            jq -n \
-              --arg state "$state" \
-              --arg addr "${JOIN_ADDRESS:-}" \
-              --arg run "$GITHUB_RUN_ID" \
-              --arg started "$(date -u +%FT%TZ)" \
-              '{state:$state, join_address:$addr, run_id:$run, started_at:$started}' > status.json
-            GH_TOKEN="$BACKUP_PAT" gh release view status --repo "$BACKUP_REPO" >/dev/null 2>&1 || \
-              GH_TOKEN="$BACKUP_PAT" gh release create status --repo "$BACKUP_REPO" \
-                --title "Server status" --notes "Live join address for the bot" || true
-            GH_TOKEN="$BACKUP_PAT" gh release upload status status.json --clobber --repo "$BACKUP_REPO" || true
-          }
 
           # Start BDS through the manager in the background.
           SESSION_MINUTES="${SESSION_MINUTES}" BACKUP_PAT="$BACKUP_PAT" BACKUP_EVERY_MINUTES="${BACKUP_EVERY_MINUTES}" \
@@ -403,14 +390,9 @@ jobs:
           # Mark that the world was actually online; the shutdown backup only runs then.
           touch .server-ready
 
-          # Tell the bot the server is reachable.
-          publish_status online
-
           wait "$MANAGER_PID"
           EXIT_CODE=$?
           echo "Manager exited with code $EXIT_CODE"
-
-          publish_status offline
 
           kill "$WATERDOG_PID" 2>/dev/null || true
           wait "$WATERDOG_PID" 2>/dev/null || true

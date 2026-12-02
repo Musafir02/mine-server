@@ -7,15 +7,19 @@ process and the online `save hold` / `save query` / `save resume` backup flow.
 This wrapper adds:
 
 - a session timer (GitHub Actions job limit)
-- periodic online backups
+- periodic online backups (the first one soon after startup)
 - repackaging backups as `world-latest.zip` with a `worlds/<world>` layout
 - uploads to the private `mine-bot` releases (`world-backup` tag)
+- player tracking, published to `status.json` for Discord join/leave messages
+- a `control.json` channel for graceful stop requests and operator promotion
+- an idle shutdown after IDLE_MINUTES with no players online
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -24,7 +28,10 @@ import tempfile
 import threading
 import time
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
+
+import requests
 
 # `python manager/runner.py` puts manager/ on sys.path, which is where core/
 # and utils/ live.
@@ -37,22 +44,243 @@ os.chdir(ROOT)
 
 SESSION_MINUTES = max(1, min(330, int(os.environ.get("SESSION_MINUTES", "320"))))
 BACKUP_EVERY_MINUTES = max(5, int(os.environ.get("BACKUP_EVERY_MINUTES", "30")))
+IDLE_MINUTES = max(5, int(os.environ.get("IDLE_MINUTES", "20")))
 BACKUP_REPO = os.environ.get("BACKUP_REPO", "Musafir02/mine-bot").strip()
 BACKUP_PAT = os.environ.get("BACKUP_PAT", "").strip()
+GITHUB_RUN_ID = os.environ.get("GITHUB_RUN_ID", "").strip()
+JOIN_ADDRESS = os.environ.get("JOIN_ADDRESS", "").strip()
 KEEP_SNAPSHOTS = 5
+CONTROL_POLL_SECONDS = 15
+STATUS_HEARTBEAT_SECONDS = 90
+MAX_EVENTS = 40
+
+GITHUB_API = "https://api.github.com"
+GH_HEADERS = {
+    "Authorization": f"Bearer {BACKUP_PAT}",
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+}
+CONNECT_PATTERN = re.compile(r"Player connected:\s*([^,]+)")
+DISCONNECT_PATTERN = re.compile(r"Player disconnected:\s*([^,]+)")
 
 shutdown = threading.Event()
+state_lock = threading.Lock()
+
+RUNNER: ServerRunner | None = None
+AUTOMATION: ServerAutomation | None = None
+
+players: list[str] = []
+events: list[dict] = []
+event_seq = 0
+last_nonempty = time.time()
+started_at = ""
+state = "starting"
+stop_reason: str | None = None
+desired_admins: set[str] = set()
+opped: set[str] = set()
+server_ready = threading.Event()
 
 
 def log(message: str) -> None:
     print(f"[manager] {message}", flush=True)
 
 
-def on_signal(signum, _frame) -> None:
-    log(f"received signal {signum}; shutting down")
-    shutdown.set()
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# --------------------------------------------------------------------------- #
+# BDS process commands
+# --------------------------------------------------------------------------- #
+def send(command: str) -> None:
+    try:
+        if RUNNER is None:
+            return
+        with RUNNER.lock():
+            if RUNNER.is_running():
+                RUNNER.send_command(command)
+    except Exception as exc:  # noqa: BLE001
+        log(f"send_command '{command}' failed: {exc}")
+
+
+def sync_ops() -> None:
+    """Make online players' operator state match the desired admins list."""
+    with state_lock:
+        desired = set(desired_admins)
+        online = set(players)
+        current = set(opped)
+    for name in (online & desired) - current:
+        send(f"op {name}")
+        with state_lock:
+            opped.add(name)
+    for name in current - desired:
+        send(f"deop {name}")
+        with state_lock:
+            opped.discard(name)
+
+
+# --------------------------------------------------------------------------- #
+# Player tracking + events
+# --------------------------------------------------------------------------- #
+def add_event(kind: str, player: str) -> None:
+    global event_seq
+    with state_lock:
+        event_seq += 1
+        events.append(
+            {
+                "seq": event_seq,
+                "type": kind,
+                "player": player,
+                "online": list(players),
+                "count": len(players),
+                "ts": utc_now(),
+            }
+        )
+        del events[:-MAX_EVENTS]
+
+
+def handle_server_output(_level, _timestamp, message: str, _line: str) -> None:
+    global last_nonempty, state
+    if "Server started" in message and not server_ready.is_set():
+        server_ready.set()
+        with state_lock:
+            if state == "starting":
+                state = "online"
+        log("server reported ready")
+        sync_ops()
+
+    connect = CONNECT_PATTERN.search(message)
+    if connect:
+        name = connect.group(1).strip()
+        if name:
+            with state_lock:
+                if name not in players:
+                    players.append(name)
+                last_nonempty = time.time()
+            add_event("join", name)
+            log(f"player joined: {name}")
+            sync_ops()
+        return
+
+    disconnect = DISCONNECT_PATTERN.search(message)
+    if disconnect:
+        name = disconnect.group(1).strip()
+        if name:
+            with state_lock:
+                if name in players:
+                    players.remove(name)
+                opped.discard(name)
+                last_nonempty = time.time()
+            add_event("leave", name)
+            log(f"player left: {name}")
+
+
+def confirm_empty() -> bool:
+    """Ask BDS for the player list; True only when it clearly reports zero."""
+    if RUNNER is None or not RUNNER.is_running() or AUTOMATION is None:
+        return False
+    try:
+        with RUNNER.lock():
+            report = AUTOMATION.get_online_players()
+    except Exception as exc:  # noqa: BLE001
+        log(f"player list check failed: {exc}")
+        return False
+    return "There are 0/" in report
+
+
+# --------------------------------------------------------------------------- #
+# GitHub release assets: status.json (write) and control.json (read)
+# --------------------------------------------------------------------------- #
+def gh_release(tag: str):
+    response = requests.get(
+        f"{GITHUB_API}/repos/{BACKUP_REPO}/releases/tags/{tag}",
+        headers=GH_HEADERS,
+        timeout=30,
+    )
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    return response.json()
+
+
+def gh_read_json(tag: str, name: str):
+    release = gh_release(tag)
+    if not release:
+        return None
+    asset = next((a for a in release.get("assets", []) if a.get("name") == name), None)
+    if not asset:
+        return None
+    response = requests.get(
+        asset["url"],
+        headers={**GH_HEADERS, "Accept": "application/octet-stream"},
+        timeout=30,
+    )
+    if response.status_code != 200:
+        return None
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def gh_write_json(tag: str, title: str, name: str, payload: dict) -> None:
+    if not BACKUP_PAT:
+        return
+    release = gh_release(tag)
+    if release is None:
+        created = requests.post(
+            f"{GITHUB_API}/repos/{BACKUP_REPO}/releases",
+            headers=GH_HEADERS,
+            json={"tag_name": tag, "name": title, "body": "managed by mine-bot"},
+            timeout=30,
+        )
+        created.raise_for_status()
+        release = gh_release(tag)
+    for asset in release.get("assets", []):
+        if asset.get("name") == name:
+            requests.delete(
+                f"{GITHUB_API}/repos/{BACKUP_REPO}/releases/assets/{asset['id']}",
+                headers=GH_HEADERS,
+                timeout=30,
+            )
+    response = requests.post(
+        f"https://uploads.github.com/repos/{BACKUP_REPO}/releases/{release['id']}/assets",
+        headers={**GH_HEADERS, "Content-Type": "application/json"},
+        params={"name": name},
+        data=json.dumps(payload).encode("utf-8"),
+        timeout=30,
+    )
+    response.raise_for_status()
+
+
+def status_payload() -> dict:
+    with state_lock:
+        return {
+            "state": state,
+            "join_address": JOIN_ADDRESS,
+            "run_id": GITHUB_RUN_ID,
+            "started_at": started_at,
+            "updated_at": utc_now(),
+            "players": list(players),
+            "count": len(players),
+            "event_seq": event_seq,
+            "events": list(events),
+            "idle_minutes": IDLE_MINUTES,
+            "reason": stop_reason,
+        }
+
+
+def publish_status() -> None:
+    payload = status_payload()
+    try:
+        gh_write_json("status", "Server status", "status.json", payload)
+    except Exception as exc:  # noqa: BLE001
+        log(f"status publish failed: {exc}")
+
+
+# --------------------------------------------------------------------------- #
+# Backups
+# --------------------------------------------------------------------------- #
 def gh(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["GH_TOKEN"] = BACKUP_PAT
@@ -84,12 +312,7 @@ def ensure_release(tag: str, title: str) -> None:
 
 
 def repackage_backup(backup_zip: Path, world_name: str, out_zip: Path) -> None:
-    """Turn a manager backup zip into `worlds/<world_name>/...`.
-
-    The manager zips one top-level directory (the backup name) whose contents
-    are the world files. Older/other layouts may instead contain a directory
-    literally named `world_name`, so both are supported.
-    """
+    """Turn a manager backup zip into `worlds/<world_name>/...`."""
     with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(backup_zip) as archive:
             archive.extractall(tmp)
@@ -188,7 +411,7 @@ def upload_latest_backup(config: ServerConfig) -> None:
 def backup_once(automation: ServerAutomation, config: ServerConfig) -> None:
     try:
         message = automation.smart_backup()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         log(f"backup failed: {exc}")
         return
 
@@ -198,41 +421,151 @@ def backup_once(automation: ServerAutomation, config: ServerConfig) -> None:
 
     try:
         upload_latest_backup(config)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         log(f"backup upload failed: {exc}")
 
 
+# --------------------------------------------------------------------------- #
+# Background workers
+# --------------------------------------------------------------------------- #
+def backup_worker(automation: ServerAutomation, config: ServerConfig) -> None:
+    # First backup soon after startup so even a short session leaves a
+    # restorable release backup, then every BACKUP_EVERY_MINUTES.
+    if shutdown.wait(150):
+        return
+    backup_once(automation, config)
+    while not shutdown.wait(BACKUP_EVERY_MINUTES * 60):
+        backup_once(automation, config)
+
+
+def control_worker() -> None:
+    """Poll control.json for stop requests and operator changes."""
+    global desired_admins
+    while not shutdown.is_set():
+        try:
+            control = gh_read_json("control", "control.json") or {}
+        except Exception as exc:  # noqa: BLE001
+            log(f"control read failed: {exc}")
+            control = {}
+
+        stop_run = control.get("stop_run_id")
+        if (
+            stop_run
+            and GITHUB_RUN_ID
+            and str(stop_run) == GITHUB_RUN_ID
+            and not shutdown.is_set()
+        ):
+            log("graceful stop requested from Discord")
+            if server_ready.is_set():
+                send("say Server is shutting down for a backup.")
+            request_shutdown("stop")
+            return
+
+        admins = {str(name).strip() for name in (control.get("admins") or []) if str(name).strip()}
+        with state_lock:
+            desired_admins = admins
+        sync_ops()
+
+        if shutdown.wait(CONTROL_POLL_SECONDS):
+            return
+
+
+def idle_worker() -> None:
+    """Stop gracefully once nobody has been online for IDLE_MINUTES."""
+    global last_nonempty
+    while not shutdown.is_set():
+        if shutdown.wait(60):
+            return
+        if not server_ready.is_set():
+            continue
+        with state_lock:
+            empty = not players
+            idle_for = time.time() - last_nonempty
+        if not empty or idle_for < IDLE_MINUTES * 60:
+            continue
+        if not confirm_empty():
+            with state_lock:
+                last_nonempty = time.time()
+            continue
+        log(f"no players for {idle_for / 60:.1f} min; stopping (idle)")
+        send("say Server shutting down (idle). Backing up first.")
+        request_shutdown("idle")
+        return
+
+
+def status_worker() -> None:
+    last_signature = None
+    last_publish = 0.0
+    while not shutdown.is_set():
+        with state_lock:
+            signature = (state, tuple(players), event_seq)
+        now = time.time()
+        if signature != last_signature or now - last_publish >= STATUS_HEARTBEAT_SECONDS:
+            publish_status()
+            last_signature = signature
+            last_publish = now
+        if shutdown.wait(10):
+            return
+
+
+def request_shutdown(reason: str) -> None:
+    global stop_reason
+    with state_lock:
+        stop_reason = reason
+    shutdown.set()
+
+
+def on_signal(signum, _frame) -> None:
+    log(f"received signal {signum}; shutting down")
+    request_shutdown("signal")
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
 def main() -> int:
+    global RUNNER, AUTOMATION, started_at, state, last_nonempty
+
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 
     config = ServerConfig()
     runner = ServerRunner(config)
     automation = ServerAutomation(config, runner)
+    RUNNER = runner
+    AUTOMATION = automation
 
     runner.stdout_broadcaster.subscribe(lambda _l, _t, _m, line: print(line, flush=True))
+    runner.stdout_broadcaster.subscribe(handle_server_output)
     automation.automation_output_broadcaster.subscribe(
         lambda _l, _t, _m, line: print(line, flush=True)
     )
 
+    started_at = utc_now()
+    last_nonempty = time.time()
     runner.start()
     log(
         f"server started; session={SESSION_MINUTES} min, "
-        f"backup every {BACKUP_EVERY_MINUTES} min, backup repo={BACKUP_REPO}"
+        f"backup every {BACKUP_EVERY_MINUTES} min, idle stop after {IDLE_MINUTES} min, "
+        f"backup repo={BACKUP_REPO}"
     )
 
-    def backup_worker() -> None:
-        # First backup soon after startup so even a short session leaves a
-        # restorable release backup, then every BACKUP_EVERY_MINUTES.
-        if shutdown.wait(150):
-            return
-        backup_once(automation, config)
-        while not shutdown.wait(BACKUP_EVERY_MINUTES * 60):
-            backup_once(automation, config)
+    threads = [
+        threading.Thread(target=backup_worker, args=(automation, config), daemon=True),
+        threading.Thread(target=control_worker, daemon=True),
+        threading.Thread(target=idle_worker, daemon=True),
+        threading.Thread(target=status_worker, daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
 
-    threading.Thread(target=backup_worker, daemon=True).start()
+    publish_status()
 
     shutdown.wait(SESSION_MINUTES * 60)
+
+    with state_lock:
+        state = "stopping"
+    publish_status()
 
     try:
         if runner.is_running():
@@ -249,10 +582,13 @@ def main() -> int:
                     log(message)
                     if message.startswith("Backup completed"):
                         upload_latest_backup(config)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 log(f"final offline backup failed: {exc}")
             automation.logger.stop()
 
+    with state_lock:
+        state = "offline"
+    publish_status()
     log("manager exited")
     return 0
 
