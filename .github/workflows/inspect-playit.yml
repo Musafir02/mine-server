@@ -21,8 +21,11 @@ jobs:
             exit 1
           fi
           curl -sS --fail-with-body \
+            -X POST \
             -H "Authorization: Agent-Key ${PLAYIT_SECRET}" \
             -H "Accept: application/json" \
+            -H "Content-Type: application/json" \
+            -d '{}' \
             "https://api.playit.gg/v1/tunnels/list" \
             -o tunnels.json
           echo "HTTP OK, bytes=$(wc -c < tunnels.json)"
