@@ -362,11 +362,26 @@ jobs:
           fi
           echo "BDS is up on 127.0.0.1:19142"
 
-          # Start WaterdogPE.
-          (cd waterdog && java -Xms256M -Xmx1G \
-            -Dio.netty.tryReflectionSetAccessible=true \
-            --add-opens java.base/jdk.internal.misc=ALL-UNNAMED \
-            -jar Waterdog.jar) > logs/waterdog.log 2>&1 &
+          # Start WaterdogPE under a watchdog: if the proxy crashes, restart it
+          # so the server stays joinable while BDS keeps running.
+          waterdog_watchdog() {
+            local attempts=0
+            while (( attempts < 10 )); do
+              local code=0
+              ( cd waterdog && exec java -Xms256M -Xmx1G \
+                  -Dio.netty.tryReflectionSetAccessible=true \
+                  --add-opens java.base/jdk.internal.misc=ALL-UNNAMED \
+                  -jar Waterdog.jar ) >> logs/waterdog.log 2>&1 || code=$?
+              attempts=$((attempts + 1))
+              echo "WaterdogPE exited (code $code); restart $attempts/10 in 5s" >> logs/waterdog.log
+              if (( attempts >= 10 )); then
+                echo "WaterdogPE crashed 10 times; giving up." >> logs/waterdog.log
+                break
+              fi
+              sleep 5
+            done
+          }
+          waterdog_watchdog &
           WATERDOG_PID=$!
 
           registered=0
@@ -395,6 +410,7 @@ jobs:
           echo "Manager exited with code $EXIT_CODE"
 
           kill "$WATERDOG_PID" 2>/dev/null || true
+          pkill -f "Waterdog.jar" 2>/dev/null || true
           wait "$WATERDOG_PID" 2>/dev/null || true
           exit "$EXIT_CODE"
 
@@ -424,6 +440,10 @@ jobs:
           fi
           out="$(mktemp -d)"
           (cd server && zip -qr "$out/world-latest.zip" worlds)
+          if ! unzip -t "$out/world-latest.zip" >/dev/null 2>&1; then
+            echo "::error::Shutdown backup zip failed the integrity check; not uploading."
+            exit 1
+          fi
           stamp="$(date -u +%Y%m%d-%H%M%S)"
           cp "$out/world-latest.zip" "$out/world-$stamp.zip"
           gh release view world-backup --repo "$BACKUP_REPO" >/dev/null 2>&1 || \

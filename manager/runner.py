@@ -68,6 +68,7 @@ state_lock = threading.Lock()
 
 RUNNER: ServerRunner | None = None
 AUTOMATION: ServerAutomation | None = None
+CONFIG: ServerConfig | None = None
 
 players: list[str] = []
 events: list[dict] = []
@@ -79,6 +80,9 @@ stop_reason: str | None = None
 desired_admins: set[str] = set()
 opped: set[str] = set()
 server_ready = threading.Event()
+backup_lock = threading.Lock()
+last_say_id = 0
+last_backup_request_id = 0
 
 
 def log(message: str) -> None:
@@ -368,6 +372,16 @@ def prune_snapshots() -> None:
         log(f"pruned old snapshot {old}")
 
 
+def verify_zip(path: Path) -> bool:
+    """Check a zip's CRCs before uploading it as a backup."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return archive.testzip() is None
+    except Exception as exc:  # noqa: BLE001
+        log(f"zip integrity check failed for {path.name}: {exc}")
+        return False
+
+
 def upload_latest_backup(config: ServerConfig) -> None:
     if not BACKUP_PAT:
         log("BACKUP_PAT missing; skipping release upload")
@@ -390,6 +404,9 @@ def upload_latest_backup(config: ServerConfig) -> None:
         latest_zip = Path(tmp) / "world-latest.zip"
         snapshot_zip = Path(tmp) / f"world-{stamp}.zip"
         repackage_backup(latest, config.world_name, latest_zip)
+        if not verify_zip(latest_zip):
+            log(f"skipping upload: {latest_zip.name} failed the integrity check")
+            return
         shutil.copy2(latest_zip, snapshot_zip)
 
         ensure_release("world-backup", "World backups")
@@ -411,20 +428,21 @@ def upload_latest_backup(config: ServerConfig) -> None:
 
 
 def backup_once(automation: ServerAutomation, config: ServerConfig) -> None:
-    try:
-        message = automation.smart_backup()
-    except Exception as exc:  # noqa: BLE001
-        log(f"backup failed: {exc}")
-        return
+    with backup_lock:
+        try:
+            message = automation.smart_backup()
+        except Exception as exc:  # noqa: BLE001
+            log(f"backup failed: {exc}")
+            return
 
-    log(message)
-    if not message.startswith("Backup completed"):
-        return
+        log(message)
+        if not message.startswith("Backup completed"):
+            return
 
-    try:
-        upload_latest_backup(config)
-    except Exception as exc:  # noqa: BLE001
-        log(f"backup upload failed: {exc}")
+        try:
+            upload_latest_backup(config)
+        except Exception as exc:  # noqa: BLE001
+            log(f"backup upload failed: {exc}")
 
 
 # --------------------------------------------------------------------------- #
@@ -441,8 +459,8 @@ def backup_worker(automation: ServerAutomation, config: ServerConfig) -> None:
 
 
 def control_worker() -> None:
-    """Poll control.json for stop requests and operator changes."""
-    global desired_admins
+    """Poll control.json for stop requests, operator changes, say and backup."""
+    global desired_admins, last_say_id, last_backup_request_id
     while not shutdown.is_set():
         try:
             control = gh_read_json("control", "control.json") or {}
@@ -467,6 +485,39 @@ def control_worker() -> None:
         with state_lock:
             desired_admins = admins
         sync_ops()
+
+        say = control.get("say") or {}
+        try:
+            say_id = int(say.get("id") or 0)
+        except (TypeError, ValueError):
+            say_id = 0
+        if (
+            say.get("run_id")
+            and str(say.get("run_id")) == GITHUB_RUN_ID
+            and say_id > last_say_id
+        ):
+            last_say_id = say_id
+            text = " ".join(str(say.get("text") or "").split())
+            if text:
+                send(f"say {text}")
+                log(f"say requested: {text}")
+
+        backup_request = control.get("backup") or {}
+        try:
+            backup_id = int(backup_request.get("id") or 0)
+        except (TypeError, ValueError):
+            backup_id = 0
+        if (
+            backup_request.get("run_id")
+            and str(backup_request.get("run_id")) == GITHUB_RUN_ID
+            and backup_id > last_backup_request_id
+        ):
+            last_backup_request_id = backup_id
+            if AUTOMATION is not None and CONFIG is not None:
+                log("manual backup requested")
+                threading.Thread(
+                    target=backup_once, args=(AUTOMATION, CONFIG), daemon=True
+                ).start()
 
         if shutdown.wait(CONTROL_POLL_SECONDS):
             return
@@ -526,7 +577,7 @@ def on_signal(signum, _frame) -> None:
 # Main
 # --------------------------------------------------------------------------- #
 def main() -> int:
-    global RUNNER, AUTOMATION, started_at, state, last_nonempty
+    global RUNNER, AUTOMATION, CONFIG, started_at, state, last_nonempty
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
@@ -536,6 +587,7 @@ def main() -> int:
     automation = ServerAutomation(config, runner)
     RUNNER = runner
     AUTOMATION = automation
+    CONFIG = config
 
     runner.stdout_broadcaster.subscribe(lambda _l, _t, _m, line: print(line, flush=True))
     runner.stdout_broadcaster.subscribe(handle_server_output)
