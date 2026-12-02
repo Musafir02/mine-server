@@ -144,7 +144,7 @@ jobs:
         env:
           BEDROCKNODE_TOKEN: ${{ secrets.BEDROCKNODE_TOKEN }}
           BEDROCKNODE_NODE: ${{ vars.BEDROCKNODE_NODE || 'ASIA' }}
-          BEDROCKNODE_DISABLE_RAW_UDP: "1"
+          BEDROCKNODE_DISABLE_RAW_UDP: "0"
         run: |
           set -euo pipefail
           if [ -z "${BEDROCKNODE_TOKEN:-}" ]; then
