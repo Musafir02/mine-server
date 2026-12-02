@@ -163,6 +163,10 @@ jobs:
             exit 1
           fi
 
+          echo "Tunnels on this account:"
+          jq -r '.data.tunnels[] | "  - \(.id // "?"): \(.name // "(unnamed)") type=\(.tunnel_type // "unknown")"' tunnels.json || true
+          jq '.data' tunnels.json | head -n 60 || true
+
           tunnel_id="$(jq -r '.data.tunnels[] | select(.tunnel_type == "nethernet-with-signaling") | .id' tunnels.json | head -n1)"
           if [ -z "$tunnel_id" ]; then
             echo "::error::No nethernet-with-signaling tunnel found for this agent. Create a Minecraft Bedrock (NetherNet) tunnel in playit.gg and assign it to this agent."
