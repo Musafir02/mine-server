@@ -1,0 +1,95 @@
+name: playit agent
+
+# Keeps a playit agent online so a NetherNet (Minecraft Bedrock Dedicated Server)
+# tunnel can be created in the playit dashboard and attached to THIS agent.
+# Numeric inputs only: no user text ever reaches the shell.
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "How long to keep the agent online (minutes, 5-340)"
+        required: false
+        default: "330"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: playit-agent
+  cancel-in-progress: false
+
+env:
+  PLAYIT_IMAGE: ghcr.io/playit-cloud/playit-agent:latest
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Validate keep-alive minutes
+        id: mins
+        run: |
+          set -euo pipefail
+          raw="${{ inputs.minutes }}"
+          if ! [[ "$raw" =~ ^[0-9]+$ ]]; then
+            echo "::error::minutes must be a whole number."
+            exit 1
+          fi
+          if (( raw < 5 )); then raw=5; fi
+          if (( raw > 340 )); then raw=340; fi
+          echo "value=$raw" >> "$GITHUB_OUTPUT"
+          echo "Keeping the agent online for ${raw} minutes."
+
+      - name: Start playit agent
+        env:
+          PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PLAYIT_SECRET:-}" ]; then
+            echo "::error::PLAYIT_SECRET secret missing. Copy the agent secret from the playit dashboard."
+            exit 1
+          fi
+          docker pull "$PLAYIT_IMAGE"
+          docker run -d --name playit --restart unless-stopped --network host \
+            -e SECRET_KEY="$PLAYIT_SECRET" "$PLAYIT_IMAGE"
+          sleep 8
+          echo "----- playit agent log -----"
+          docker logs playit 2>&1 | tail -n 40 || true
+
+      - name: Keep agent online (create your tunnel now)
+        env:
+          PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
+          MINUTES: ${{ steps.mins.outputs.value }}
+        run: |
+          set -uo pipefail
+          end=$(( $(date +%s) + MINUTES * 60 ))
+          last_count=""
+          while (( $(date +%s) < end )); do
+            curl -sS -X POST \
+              -H "Authorization: Agent-Key ${PLAYIT_SECRET}" \
+              -H "Accept: application/json" \
+              -H "Content-Type: application/json" \
+              -d '{}' \
+              "https://api.playit.gg/v1/tunnels/list" -o tunnels.json || true
+
+            count="$(jq -r '.data.tunnels | length' tunnels.json 2>/dev/null || echo '?')"
+            if [ "$count" != "$last_count" ]; then
+              echo "[$(date -u +%H:%M:%S)] tunnels on this agent: $count"
+              last_count="$count"
+            fi
+            if [ "$count" != "0" ] && [ "$count" != "?" ]; then
+              echo "----- tunnel(s) detected on this agent -----"
+              jq '.data.tunnels[] | {id, name, tunnel_type, nethernet_token, connect_addresses, origin}' tunnels.json || true
+              echo "-------------------------------------------"
+            fi
+            sleep 20
+          done
+          echo "Keep-alive window ended. Agent will stop."
+
+      - name: Stop playit agent
+        if: always()
+        run: |
+          echo "----- final playit agent log -----"
+          docker logs playit 2>&1 | tail -n 60 || true
+          docker stop playit >/dev/null 2>&1 || true
