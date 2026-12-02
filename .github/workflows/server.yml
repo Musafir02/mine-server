@@ -25,8 +25,6 @@ env:
   # Mirrored as a GitHub Release asset because minecraft.net downloads are unreliable from runners.
   BDS_URL: "https://github.com/Musafir02/mine-server/releases/download/bds-1.26.66.1/bedrock-server-1.26.66.1.zip"
   TUNNEL_VERSION: "1.4.1"
-  TUNNEL_URL: "https://github.com/stonercraft420/BedrockNodeTunnel/releases/download/v1.4.1/nethernet-client-linux-amd64"
-  TUNNEL_SHA256: "b31a62c8ff7daa416d5bcf85322bc88b1fe7b92d718449f25a35da229a74e44e"
   # World backups and live status live in the private bot repository.
   BACKUP_REPO: "Musafir02/mine-bot"
 
@@ -113,17 +111,40 @@ jobs:
             echo "Backup $RESTORE_BACKUP not found; keeping cache/fresh world."
           fi
 
-      - name: Download tunnel client
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Build tunnel client (raw UDP optional)
         run: |
-          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$TUNNEL_URL" -o nethernet-client
-          echo "${TUNNEL_SHA256}  nethernet-client" | sha256sum -c -
+          set -euo pipefail
+          rm -rf tunnel-src
+          git clone --depth 1 --branch "v${TUNNEL_VERSION}" https://github.com/stonercraft420/BedrockNodeTunnel.git tunnel-src
+          cd tunnel-src
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("client.go")
+          source = path.read_text()
+          needle = "func runRawUDPFastLane(stopCh <-chan struct{}, regionCode, controlAddr, token, localUDPIP string, localUDPDefault int) {"
+          if needle not in source:
+              raise SystemExit("runRawUDPFastLane signature not found")
+          guard = '\n\tif os.Getenv("BEDROCKNODE_DISABLE_RAW_UDP") == "1" {\n\t\treturn\n\t}'
+          if "BEDROCKNODE_DISABLE_RAW_UDP" not in source:
+              source = source.replace(needle, needle + guard, 1)
+              path.write_text(source)
+          PY
+          go build -trimpath -ldflags "-s -w" -o ../nethernet-client client.go
+          cd ..
           chmod +x nethernet-client
           ./nethernet-client -version
+          grep -n "BEDROCKNODE_DISABLE_RAW_UDP" tunnel-src/client.go
 
       - name: Start tunnel and resolve public endpoint
         env:
           BEDROCKNODE_TOKEN: ${{ secrets.BEDROCKNODE_TOKEN }}
           BEDROCKNODE_NODE: ${{ vars.BEDROCKNODE_NODE || 'ASIA' }}
+          BEDROCKNODE_DISABLE_RAW_UDP: "1"
         run: |
           set -euo pipefail
           if [ -z "${BEDROCKNODE_TOKEN:-}" ]; then
