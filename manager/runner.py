@@ -111,10 +111,12 @@ def sync_ops() -> None:
         current = set(opped)
     for name in (online & desired) - current:
         send(f"op {name}")
+        log(f"granted operator: {name}")
         with state_lock:
             opped.add(name)
     for name in current - desired:
         send(f"deop {name}")
+        log(f"revoked operator: {name}")
         with state_lock:
             opped.discard(name)
 
