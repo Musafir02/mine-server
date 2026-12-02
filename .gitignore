@@ -6,3 +6,8 @@ bedrocknode-token.txt
 tunnel.log
 tunnel.pid
 nethernet-client
+
+backups/
+logs/
+__pycache__/
+*.pyc

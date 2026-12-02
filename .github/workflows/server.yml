@@ -8,12 +8,12 @@ on:
         required: false
         default: "320"
       restore_backup:
-        description: "World backup asset name (world-latest.zip or world-YYYYMMDD-HHMMSS.zip)"
+        description: "World backup asset (world-latest.zip or world-YYYYMMDD-HHMMSS.zip)"
         required: false
         default: "world-latest.zip"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: bedrock-server
@@ -24,11 +24,11 @@ env:
   # Official source: https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-1.26.66.1.zip
   # Mirrored as a GitHub Release asset because minecraft.net downloads are unreliable from runners.
   BDS_URL: "https://github.com/Musafir02/mine-server/releases/download/bds-1.26.66.1/bedrock-server-1.26.66.1.zip"
-  # Raw TCP+UDP tunnel built for Bedrock 1.26+ NetherNet. It forwards BDS's own
-  # signaling, so the world stays vanilla: no WaterdogPE, no proxy identity reset.
   TUNNEL_VERSION: "1.4.1"
   TUNNEL_URL: "https://github.com/stonercraft420/BedrockNodeTunnel/releases/download/v1.4.1/nethernet-client-linux-amd64"
   TUNNEL_SHA256: "b31a62c8ff7daa416d5bcf85322bc88b1fe7b92d718449f25a35da229a74e44e"
+  # World backups and live status live in the private bot repository.
+  BACKUP_REPO: "Musafir02/mine-bot"
 
 jobs:
   bedrock:
@@ -79,6 +79,15 @@ jobs:
           cp config/allowlist.json server/allowlist.json
           cp config/permissions.json server/permissions.json
 
+      - name: Check backup credentials
+        env:
+          BACKUP_PAT: ${{ secrets.BACKUP_PAT }}
+        run: |
+          if [ -z "$BACKUP_PAT" ]; then
+            echo "::error::BACKUP_PAT secret missing. Create a fine-grained PAT with Contents read/write on $BACKUP_REPO."
+            exit 1
+          fi
+
       - name: Restore world
         id: world-cache
         uses: actions/cache/restore@v4
@@ -91,17 +100,17 @@ jobs:
       - name: Restore world from release backup
         if: steps.world-cache.outputs.cache-matched-key == '' || inputs.restore_backup != 'world-latest.zip'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.BACKUP_PAT }}
           RESTORE_BACKUP: ${{ inputs.restore_backup || 'world-latest.zip' }}
         run: |
           set -euo pipefail
           mkdir -p server/worlds
-          if gh release download world-backup --repo "$GITHUB_REPOSITORY" -p "$RESTORE_BACKUP" -D /tmp 2>/dev/null; then
+          if gh release download world-backup --repo "$BACKUP_REPO" -p "$RESTORE_BACKUP" -D /tmp 2>/dev/null; then
             rm -rf server/worlds
             unzip -q "/tmp/$RESTORE_BACKUP" -d server
-            echo "Restored $RESTORE_BACKUP from the world-backup release."
+            echo "Restored $RESTORE_BACKUP from $BACKUP_REPO."
           else
-            echo "Backup $RESTORE_BACKUP not found; keeping the cache/fresh world."
+            echo "Backup $RESTORE_BACKUP not found; keeping cache/fresh world."
           fi
 
       - name: Download tunnel client
@@ -194,7 +203,7 @@ jobs:
         if: success()
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.BACKUP_PAT }}
         run: |
           set -euo pipefail
           jq -n \
@@ -202,14 +211,24 @@ jobs:
             --arg run "$GITHUB_RUN_ID" \
             --arg started "$(date -u +%FT%TZ)" \
             '{state:"online", join_address:$addr, run_id:$run, started_at:$started}' > status.json
-          gh release view status --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create status --repo "$GITHUB_REPOSITORY" --title "Server status" --notes "Live join address for the bot"
-          gh release upload status status.json --clobber --repo "$GITHUB_REPOSITORY"
+          gh release view status --repo "$BACKUP_REPO" >/dev/null 2>&1 || \
+            gh release create status --repo "$BACKUP_REPO" --title "Server status" --notes "Live join address for the bot"
+          gh release upload status status.json --clobber --repo "$BACKUP_REPO"
 
-      - name: Run BDS
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install manager dependencies
+        run: pip install -r manager/requirements.txt
+
+      - name: Run server manager
         env:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
-        run: bash scripts/run-server.sh
+          BACKUP_PAT: ${{ secrets.BACKUP_PAT }}
+          BACKUP_EVERY_MINUTES: "30"
+        run: python manager/runner.py
 
       - name: Stop tunnel
         if: always()
@@ -222,35 +241,12 @@ jobs:
           echo "----- tunnel.log (tail) -----"
           tail -n 100 tunnel.log 2>/dev/null || true
 
-      - name: Save world
+      - name: Save world cache
         if: always() && hashFiles('server/worlds/**') != ''
         uses: actions/cache/save@v4
         with:
           path: server/worlds
           key: world-${{ github.run_id }}
-
-      - name: Upload world backup to release
-        if: always() && hashFiles('server/worlds/**') != ''
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          stamp="$(date -u +%Y%m%d-%H%M%S)"
-          (cd server && zip -qr /tmp/world-latest.zip worlds)
-          cp /tmp/world-latest.zip "/tmp/world-${stamp}.zip"
-          gh release view world-backup --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create world-backup --repo "$GITHUB_REPOSITORY" --title "World backups" --notes "Automatic Bedrock world backups"
-          gh release upload world-backup /tmp/world-latest.zip --clobber --repo "$GITHUB_REPOSITORY"
-          gh release upload world-backup "/tmp/world-${stamp}.zip" --repo "$GITHUB_REPOSITORY"
-
-          # Keep the five newest timestamped snapshots.
-          gh release view world-backup --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name' | grep -E '^world-[0-9]{8}-[0-9]{6}\.zip$' | sort | head -n -5 | \
-            while read -r old; do
-              gh release delete-asset world-backup "$old" --yes --repo "$GITHUB_REPOSITORY"
-            done
-          echo "Uploaded world-latest.zip and world-${stamp}.zip"
 
       - name: Upload logs
         if: always()
@@ -258,8 +254,9 @@ jobs:
         with:
           name: console-${{ github.run_id }}
           path: |
+            logs/
             server/logs/console.log
-            server/logs/join-address.txt
             tunnel.log
+            status.json
           retention-days: 7
           if-no-files-found: ignore

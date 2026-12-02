@@ -1,0 +1,30 @@
+# Bedrock server manager settings.
+# The core is from colby-campbell/bedrock-server-manager (GPL-3.0).
+
+server_folder="server"
+log_folder="logs"
+backup_folder="backups"
+
+# Keep local backup files for a week. Durable copies live in the
+# mine-bot world-backup release (last five snapshots + world-latest.zip).
+backup_duration=7
+
+shutdown_timeout=120
+crash_limit=3
+
+# The manager's scheduled restart thread is not started by runner.py.
+restart_time="03:30"
+
+# The workflow pins BDS 1.26.66.1; never auto-update it.
+auto_update=false
+
+update_protected_paths=["server.properties", "allowlist.json", "permissions.json", "profanity_filter.wlist"]
+update_backup_paths=["server.properties", "allowlist.json", "permissions.json", "profanity_filter.wlist"]
+
+automation_debug=false
+
+# Discord control is the separate mine-bot Render service, not this process.
+discord_bot=false
+bot_token=""
+admin_list=[]
+discord_debug=false

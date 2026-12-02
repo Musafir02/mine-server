@@ -1,10 +1,8 @@
 # Musafir SMP — Bedrock Server on GitHub Actions
 
-Bedrock-only Minecraft server (Android **1.26.66.1**) jo GitHub Actions pe chalta hai aur **Bedrock Node Tunnel** se public hota hai. Discord bot control Phase 3–4 me aayega.
+Bedrock-only Minecraft server (Android **1.26.66.1**) jo GitHub Actions pe chalta hai. Server lifecycle aur online world backups **colby-campbell/bedrock-server-manager** ke core se chalte hain; tunnel **Bedrock Node** ka hai; Discord control alag private repo **`mine-bot`** se hota hai.
 
-> Phase 1: server manually start hota hai (workflow dispatch). World GitHub Actions cache me persist karta hai.
->
-> **No WaterdogPE, no playit.** Bedrock Node Tunnel raw TCP + UDP forward karta hai, isliye BDS apna NetherNet signaling khud chalata hai. Xbox auth, XUID, whitelist aur inventory sab vanilla BDS handle karta hai — proxy identity reset ka issue hi nahi aata.
+> **No WaterdogPE, no playit.** Bedrock Node raw TCP + UDP forward karta hai, isliye BDS apna NetherNet signaling khud chalata hai. Xbox auth, XUID, whitelist aur inventory sab vanilla BDS handle karta hai.
 
 ## Stack
 
@@ -12,76 +10,88 @@ Bedrock-only Minecraft server (Android **1.26.66.1**) jo GitHub Actions pe chalt
 |---|---|
 | Server | Bedrock Dedicated Server **1.26.66.1**, `transport=nethernet` |
 | Host | GitHub Actions (`ubuntu-latest`) |
+| Manager | `manager/` — colby-campbell/bedrock-server-manager core (GPL-3.0) |
 | Tunnel | **Bedrock Node Tunnel** v1.4.1, 1× TCP + 4× UDP NetherNet block |
-| World storage | GitHub Actions cache (temporary — Phase 2 me R2) |
-| Control | Manual workflow dispatch (Phase 1) |
+| World backups | `mine-bot` private GitHub Releases (`world-backup` tag) |
+| Control | Discord bot in `mine-bot`, running on Render free |
 
-## Playit se kyun hata diya
+## Repos
 
-Playit ka `nethernet-with-signaling` tunnel sirf UDP/WebRTC forward karta hai. BDS ko signaling ke liye TCP chahiye, isliye playit ke saath WaterdogPE proxy compulsory tha. WaterdogPE offline-mode BDS pe XUID blank bhejta hai → player ko har join pe naya samajhta hai → inventory/position reset. Uske liye unmerged PR #475 ka patch bhi lagana pad raha tha.
-
-Bedrock Node seedha **TCP 19132 + UDP block** forward karta hai. BDS 19132 pe hi rehta hai, `online-mode=true` rehta hai, aur player identity bilkul normal rehti hai. Proxy ki zaroorat khatam.
+```
+projects/mine/
+  mine-server/   # ye repo — BDS, manager, tunnel, Actions workflow
+  mine-bot/      # private — Discord bot, world backups, status release
+```
 
 ## Setup (one-time)
 
-### 1. Bedrock Node free account + token
+### 1. Bedrock Node token
 
 1. [bedrocknode.net](https://bedrocknode.net) → **Create Free Tunnel Account**.
-2. Region: **Asia-Pacific (Singapore Hub)** — India se playit ke Poland re-route se kaafi better ping.
-3. Server type: **🧱 Vanilla Bedrock Server (1 TCP + 4 UDP Ports)**.
-4. Username + password (min 6 chars). Email ki zaroorat nahi.
-5. Login karke dashboard me **🔑 Token File** button dabao — `bedrocknode-token.txt` download hoga. Us file ka poora content copy karo.
-6. GitHub repo → **Settings → Secrets and variables → Actions → New repository secret**:
-   - Name: `BEDROCKNODE_TOKEN`
-   - Value: token file ka content
+2. Region: **Asia-Pacific (Singapore Hub)**; type: **Vanilla Bedrock (1 TCP + 4 UDP)**.
+3. Dashboard → **🔑 Token File** → token copy karo.
+4. `mine-server` repo → **Settings → Secrets and variables → Actions → New repository secret**:
+   - `BEDROCKNODE_TOKEN` = token
 
-Agar tunnel kisi doosre hub pe banaya hai, to repo **Variable** banao:
-- Name: `BEDROCKNODE_NODE`
-- Value: `US`, `TX`, `UK`, `BR`, `ASIA`, ya `OC`
+Optional variable `BEDROCKNODE_NODE` (default `ASIA`).
 
-Default `ASIA` hai.
+### 2. Backup PAT
 
-### 2. Server start
+Ek fine-grained PAT banao:
+
+- `Musafir02/mine-server` — **Actions: Read and write**
+- `Musafir02/mine-bot` — **Contents: Read and write**
+
+Isko do jagah lagao:
+
+- `mine-server` → repo secret **`BACKUP_PAT`** (workflow backups/status ke liye)
+- `mine-bot` Render service → env **`GITHUB_TOKEN`** (bot dispatch + backups ke liye)
+
+### 3. Discord bot
+
+`mine-bot/README.md` follow karo: Discord token, Render free web service, UptimeRobot keep-alive. Bot commands: `!start`, `!stop`, `!restart`, `!switch`, `!status`, `!address`, `!backups`.
+
+## Server start
 
 1. Repo → **Actions** → **Bedrock Server** → **Run workflow**.
-2. `session_minutes` default `320` hai (max 330). GitHub ka hard limit 360 min hai.
-3. Run hone do. Pehli baar BDS download + start me 2–4 min lagte hain.
-4. Run summary me **Server ready** ke neeche **Join address** dikhega (`IP:port`). Wahi phone me daalna hai.
+2. `session_minutes` default `320` (max 330). Job timeout 355 min.
+3. Run summary me **Join address** (`IP:port`) dikhega.
+4. Phone: Minecraft → Play → Servers → Add Server → wahi IP/port.
 
-### 3. Phone se connect
+`!start` bhi wahi workflow dispatch karta hai. 6h handoff: bot 300 min pe next run queue karta hai; workflow ka `concurrency: bedrock-server` group naya run tab start karta hai jab purana save karke exit kare.
 
-Minecraft (Android) → **Play → Servers → Add Server**:
+## World backups
 
-- Address: run summary/log me dikha IP (e.g. `45.32.121.108`)
-- Port: wahi TCP port (e.g. `20341`)
+- Session ke dauraan har **30 min** online backup (`save hold` / `save query` / `save resume`).
+- Session end pe final online + offline backup.
+- Har backup `mine-bot` ke **`world-backup`** release me upload hota hai:
+  - `world-latest.zip` (latest, restore ke liye)
+  - `world-YYYYMMDD-HHMMSS.zip` (last 5 snapshots)
+- Restore: bot ka `!switch <backup>` ya workflow input `restore_backup`.
+- Backup zip ka layout `worlds/<level-name>/...` hai, isliye direct `server/` me unzip hota hai.
 
-Pehli baar NetherNet trust prompt aa sakta hai — **Trust** / **Allow** dabao.
-
-> Purana playit hostname (`dismissed-both.tun.ply.gg`) ab kaam nahi karega. Har run ka naya address summary se lo.
+`settings.toml` me `auto_update=false` hai — BDS version pinned rehta hai. Manager ka scheduled-restart thread start nahi hota; session timer `manager/runner.py` chalata hai.
 
 ## Error code "Guardian" (join nahi ho raha)
 
-Ye server/tunnel ka error nahi hai. Client ka Microsoft/Xbox sign-in fail ho raha hai. 1.26.66 pe kuch accounts ke liye ye Mojang bug bhi hai (`MCPE-244692`: "You need to authenticate with Microsoft services", Android).
+Ye server/tunnel ka error nahi hai. Client ka Microsoft/Xbox sign-in fail ho raha hai. 1.26.66 pe kuch accounts ke liye Mojang bug bhi hai (`MCPE-244692`).
 
 Phone pe try karo:
 
-1. Minecraft → **Settings → Profile → Sign out**, phir wapas Microsoft account se sign in.
-2. Android Settings → Apps → Minecraft → **Storage → Clear cache** (pehle cache; data clear karne se worlds delete ho sakte hain).
-3. Date/time **automatic** rakho; VPN, DNS ad-blocker, ya private DNS off karke mobile data/hotspot pe test karo.
-4. Xbox privacy settings me multiplayer allow hona chahiye. Child account ho toh `account.microsoft.com/family` pe guardian approval do — "You can join multiplayer games" aur "You can play with people outside Xbox Live" = **Allow**.
-5. Kisi doosre public Bedrock server pe join karke dekho. Wahan bhi Guardian aaye toh problem account/client side hai, hamare server me nahi.
-6. Phir bhi na ho toh account galat birthdate se child mark ho sakta hai; Microsoft account family settings check karo. Mojang ke `MCPE-244692` fix ka wait karna pad sakta hai.
+1. Minecraft → Settings → Profile → **Sign out**, phir wapas sign in.
+2. Android Settings → Apps → Minecraft → **Clear cache** (data clear mat karo).
+3. Date/time automatic; VPN, private DNS, ad-blocker off; mobile data pe test karo.
+4. Xbox privacy: "You can join multiplayer games" aur "You can play with people outside Xbox Live" = **Allow**.
+5. Kisi doosre public Bedrock server pe test karo. Wahan bhi Guardian aaye to client/account side issue hai.
 
-Server side se `online-mode=false` karke Guardian bypass **nahi** karna — usse XUID/whitelist/inventory sab tootega.
+Server side se `online-mode=false` karke bypass mat karo — XUID/whitelist/inventory toot jayega.
 
-## Whitelist (zaroori)
+## Whitelist
 
-Abhi `config/server.properties` me `allow-list=false` hai — pehle test ke liye. Iska matlab address jiske paas hai wo join kar sakta hai. Enable karne ka tarika:
+Abhi `allow-list=false` hai. Enable karne ke liye:
 
-1. Ek baar server chalao aur join karo.
-2. GitHub run page → **Artifacts** → `console-<run_id>` download karo.
-3. `console.log` me search karo: `Player connected: <Name>, xuid: <number>`.
-4. `config/allowlist.json` me entry add karo:
+1. Server chalao, join karo, `logs/` ya run artifact me `Player connected: <Name>, xuid: <number>` dekho.
+2. `config/allowlist.json` me entry add karo:
 
 ```json
 [
@@ -93,56 +103,40 @@ Abhi `config/server.properties` me `allow-list=false` hai — pehle test ke liye
 ]
 ```
 
-5. `config/server.properties` me `allow-list=true` karo.
-6. Commit karo, next run se sirf whitelisted players join kar payenge.
+3. `config/server.properties` me `allow-list=true` karo.
+4. Commit karo; next run se sirf whitelisted players join kar payenge.
 
-Ops ke liye `config/permissions.json`:
-
-```json
-[
-  {
-    "permission": "operator",
-    "xuid": "2535XXXXXXXXXXXX"
-  }
-]
-```
+Ops: `config/permissions.json` me `{"permission":"operator","xuid":"..."}`.
 
 ## Important limits
 
-- **Session max ~5.5 ghante.** Har run ke baad naya run start karna padega. Discord bot Phase 4 me `/start` `/stop` karega.
-- **World cache me hai.** 7 din tak server na chalao toh cache evict ho sakta hai. Phase 2 me R2 backup aayega.
-- **Version lock:** phone aur BDS ka version same hona chahiye. Phone update hua toh naya BDS release asset upload karke `.github/workflows/server.yml` me `BDS_VERSION` + `BDS_URL` update karo. Preview/beta client stable BDS se connect nahi hoga.
-- **Free tunnel = 4 UDP ports.** BDS inhe share karta hai, isliye 10 players tak chal sakte hain, par zyada load pe performance gir sakti hai. Premium ($2/mo) me zyada ports/tunnels milte hain — zaroorat pade tab dekhenge.
-- **Port recycle:** free tier me inactivity pe public port badal sakta hai. Workflow har run pe handshake se naya address leta hai, isliye join address har run ke summary se lena.
-- **Naya project:** Bedrock Node Nov 2026 me shuru hua, abhi ~7 GitHub stars. Client open-source Go hai aur SHA256 verify hota hai, par service ek small team chalati hai. Down ho jaye toh playit + Waterdog wapas lagana padega.
-- **Public repo:** logs aur artifacts public hain. Secrets print mat karo; join address public artifact me aa sakta hai.
-- **GitHub ToS:** Actions game server hosting ke liye nahi bana hai. Account suspension ka risk hai — apna risk hai.
-
-## Agar 24/7 reliability chahiye (Oracle alternative)
-
-GitHub Actions ka 6-hour limit aur tunnel dependency hamesha rahegi. Agar card verification kar sakte ho, **Oracle Cloud Always Free** ARM VM (2026 me 2 OCPU / 12 GB, 200 GB storage, 10 TB egress) pe BDS direct public IP ke saath chala sakte ho — Mumbai region, no tunnel, no 6h limit, no 4-player port cap. Caveats: card chahiye, ARM capacity milna luck hai, aur 7 din idle rehne pe instance reclaim ho sakta hai. Ye Phase 2 ke baad ka cleanest upgrade hai.
+- **Session max ~5.5 ghante.** Bot 6h handoff queue karta hai; downtime ~3-5 min.
+- **Backups private hain**, par GitHub Releases 2GB/asset tak. Bada world ho to snapshots kam kar denge.
+- **Version lock:** phone aur BDS same version. Phone update hua to naya BDS release asset + `BDS_VERSION`/`BDS_URL` update karo.
+- **Free tunnel = 4 UDP ports shared.** 10 players tak theek, heavy load pe performance gir sakti hai. Port inactivity pe recycle ho sakta hai; har run ka address summary se lo.
+- **Bedrock Node naya project hai** (Nov 2026). Client open-source + SHA-verified, par service small team chalati hai. Down ho to tunnel badalna padega.
+- **GitHub ToS:** Actions game server hosting ke liye nahi bana; account suspension risk hai.
 
 ## Files
 
 ```
-.github/workflows/server.yml   # BDS download, Bedrock Node tunnel, world cache, logs
-scripts/run-server.sh          # graceful stop + session timer + tunnel probe
-config/server.properties       # server settings
-config/allowlist.json          # whitelist (XUID)
+.github/workflows/server.yml   # BDS download, tunnel, manager, cache, logs
+manager/                       # colby core (ServerRunner, ServerAutomation) + runner.py
+settings.toml                  # manager config
+config/server.properties       # BDS settings
+config/allowlist.json          # whitelist
 config/permissions.json        # ops
 ```
 
-## Roadmap
+## Attribution
 
-- [x] Phase 1: BDS + Bedrock Node tunnel + manual run
-- [ ] Phase 2: R2 world backups (periodic + stop pe)
-- [ ] Phase 3: Discord bot on Render (`/status`)
-- [ ] Phase 4: `/start`, `/stop`, concurrency lock
-- [ ] Phase 5: `/whitelist add/remove`
-- [ ] Phase 6: 6h handoff, alerts, backup retention
+`manager/core` aur `manager/utils` from
+[`colby-campbell/bedrock-server-manager`](https://github.com/colby-campbell/bedrock-server-manager),
+GPL-3.0 (see `manager/LICENSE`). `manager/runner.py` is the GitHub Actions
+wrapper added here.
 
 ## Security
 
-- Kabhi bhi token/secret commit mat karo. `BEDROCKNODE_TOKEN` sirf repo secret me rakho.
-- Bot token Render ke environment variables me rahega, repo me nahi.
-- `PLAYIT_SECRET` ab use nahi ho raha; GitHub se delete kar dena chahiye.
+- `BEDROCKNODE_TOKEN`, `BACKUP_PAT`, Discord token kabhi commit mat karo.
+- `BACKUP_PAT` sirf `mine-server` (Actions R/W) aur `mine-bot` (Contents R/W) tak limited rakho.
+- Bot token sirf Render env me.
