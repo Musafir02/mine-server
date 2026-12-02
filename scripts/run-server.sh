@@ -35,6 +35,22 @@ echo "Starting Bedrock server for ${SESSION_MINUTES} minutes..."
 LD_LIBRARY_PATH=. ./bedrock_server < "$FIFO" > >(tee -a logs/console.log) 2>&1 &
 BDS_PID=$!
 
+# NetherNet health checks. The local probe proves BDS signaling is up; the public
+# probe proves the playit agent is forwarding the tunnel to this runner.
+if [[ -n "${SERVER_PORT:-}" ]]; then
+  echo "Local NetherNet signaling probe: http://127.0.0.1:${SERVER_PORT}/v1/join"
+  curl -sS -m 10 "http://127.0.0.1:${SERVER_PORT}/v1/join" || echo "  local probe failed"
+fi
+if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+  mkdir -p logs
+  printf '%s\n' "$JOIN_ADDRESS" > logs/join-address.txt
+  echo "Player join address: ${JOIN_ADDRESS}"
+  join_host="${JOIN_ADDRESS%:*}"
+  join_port="${JOIN_ADDRESS##*:}"
+  echo "Public NetherNet signaling probe: http://${join_host}:${join_port}/v1/join"
+  curl -sS -m 15 "http://${join_host}:${join_port}/v1/join" || echo "  public probe failed (playit agent may still be starting)"
+fi
+
 (
   sleep $((SESSION_MINUTES * 60))
   echo "Session time over, stopping server..."
