@@ -194,13 +194,10 @@ jobs:
 
           echo "::add-mask::$nxs_token"
 
-          if [[ "$join_host" == *":"* ]]; then
-            join_address="$join_host"
-          elif [[ "$public_port" =~ ^[0-9]+$ && "$public_port" != "0" ]]; then
-            join_address="${join_host}:${public_port}"
-          else
-            join_address="${join_host}:19132"
-          fi
+          # NetherNet tunnels always publish port 19132 to players, whatever UDP
+          # allocation port the API reports (playit's UI hardcodes 19132).
+          join_hostname="${join_host%%:*}"
+          join_address="${join_hostname}:19132"
 
           advertise=""
           if [[ -n "$public_ip" && "$public_port" =~ ^[0-9]+$ ]]; then
