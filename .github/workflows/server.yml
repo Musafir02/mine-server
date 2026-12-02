@@ -1,0 +1,98 @@
+name: Bedrock Server
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_minutes:
+        description: "Session length in minutes (1-330)"
+        required: false
+        default: "320"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bedrock-server
+  cancel-in-progress: false
+
+env:
+  BDS_VERSION: "1.26.66.1"
+  BDS_URL: "https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-1.26.66.1.zip"
+
+jobs:
+  bedrock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download BDS ${{ env.BDS_VERSION }}
+        run: |
+          curl -fsSL "$BDS_URL" -o bds.zip
+          mkdir -p server
+          unzip -q bds.zip -d server
+          chmod +x server/bedrock_server
+
+      - name: Check libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcurl4 >/dev/null 2>&1 || sudo apt-get install -y -qq libcurl4t64 >/dev/null 2>&1 || true
+          if ldd server/bedrock_server | grep -q "not found"; then
+            echo "::error::Bedrock server has missing libraries"
+            ldd server/bedrock_server | grep "not found"
+            exit 1
+          fi
+
+      - name: Apply config
+        run: |
+          cp config/server.properties server/server.properties
+          cp config/allowlist.json server/allowlist.json
+          cp config/permissions.json server/permissions.json
+
+      - name: Restore world
+        uses: actions/cache/restore@v4
+        with:
+          path: server/worlds
+          key: world-${{ github.run_id }}
+          restore-keys: |
+            world-
+
+      - name: Start playit tunnel
+        env:
+          PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
+        run: |
+          if [ -z "$PLAYIT_SECRET" ]; then
+            echo "::error::PLAYIT_SECRET repo secret missing. See README Setup section."
+            exit 1
+          fi
+          docker run -d --name playit --restart unless-stopped --network host \
+            -e SECRET_KEY="$PLAYIT_SECRET" ghcr.io/playit-cloud/playit-agent:latest
+          sleep 5
+          docker logs playit 2>&1 | tail -n 30 || true
+
+      - name: Run BDS
+        env:
+          SESSION_MINUTES: ${{ inputs.session_minutes }}
+        run: bash scripts/run-server.sh
+
+      - name: Stop playit
+        if: always()
+        run: |
+          docker stop playit >/dev/null 2>&1 || true
+          docker logs playit 2>&1 | tail -n 50 || true
+
+      - name: Save world
+        if: always() && hashFiles('server/worlds/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: server/worlds
+          key: world-${{ github.run_id }}
+
+      - name: Upload console log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-${{ github.run_id }}
+          path: server/logs/console.log
+          retention-days: 7
+          if-no-files-found: ignore
