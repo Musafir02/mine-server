@@ -334,7 +334,7 @@ jobs:
         env:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
           BACKUP_PAT: ${{ secrets.BACKUP_PAT }}
-          BACKUP_EVERY_MINUTES: "30"
+          BACKUP_EVERY_MINUTES: "15"
         run: |
           set -uo pipefail
           mkdir -p logs

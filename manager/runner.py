@@ -222,6 +222,11 @@ def main() -> int:
     )
 
     def backup_worker() -> None:
+        # First backup soon after startup so even a short session leaves a
+        # restorable release backup, then every BACKUP_EVERY_MINUTES.
+        if shutdown.wait(150):
+            return
+        backup_once(automation, config)
         while not shutdown.wait(BACKUP_EVERY_MINUTES * 60):
             backup_once(automation, config)
 
