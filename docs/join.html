@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Musafir SMP — Join</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center;
+      background: radial-gradient(circle at 50% 0%, #1d3b2a, #0b0f0d 65%);
+      color: #e8f5e9;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .card {
+      width: min(92vw, 470px); background: #111814;
+      border: 1px solid #2e4a3a; border-radius: 16px;
+      padding: 28px; box-shadow: 0 20px 60px #0008;
+    }
+    h1 { margin: 0 0 4px; font-size: 1.55rem; }
+    p { color: #9fb3a6; margin: 0 0 18px; font-size: .95rem; }
+    .addr {
+      display: flex; gap: 8px; align-items: center;
+      background: #0a0f0c; border: 1px solid #2e4a3a;
+      border-radius: 10px; padding: 12px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 1.05rem;
+    }
+    .addr span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+    button, a.btn {
+      display: block; width: 100%; box-sizing: border-box;
+      text-align: center; text-decoration: none;
+      border: 0; border-radius: 10px; padding: 14px 16px;
+      font-weight: 700; font-size: 1rem; cursor: pointer;
+    }
+    .join { background: #3ddc84; color: #06210f; margin-top: 14px; }
+    .add { background: #1f2d24; color: #cfe8d8; margin-top: 10px; }
+    .copy { background: #1f2d24; color: #cfe8d8; margin-top: 10px; }
+    .hint { margin: 16px 0 0; font-size: .85rem; color: #7f9488; line-height: 1.55; }
+    code { color: #cfe8d8; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Musafir SMP</h1>
+    <p>Minecraft Bedrock 1.26.66.1 · server online</p>
+
+    <div class="addr"><span id="addr">loading…</span></div>
+
+    <a id="join" class="btn join" href="#">▶ Join server</a>
+    <a id="add" class="btn add" href="#">＋ Add to server list</a>
+    <button id="copy" class="btn copy" type="button">Copy address</button>
+
+    <p class="hint">
+      Join button Minecraft app kholta hai (Android / Windows). Agar na khule to
+      <strong>Add to server list</strong> dabao, phir Minecraft → Play → Servers me
+      <code>Musafir SMP</code> select karo. Manual add: address niche wala, port alag.
+    </p>
+  </main>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const ip = (params.get('ip') || '').trim();
+    const port = (params.get('port') || '').trim();
+    const valid = ip.length > 0 && port.length > 0;
+    const addr = valid ? `${ip}:${port}` : 'address missing';
+
+    document.getElementById('addr').textContent = addr;
+
+    const join = document.getElementById('join');
+    const add = document.getElementById('add');
+    if (valid) {
+      join.href = `minecraft://connect/?serverUrl=${encodeURIComponent(ip)}&serverPort=${encodeURIComponent(port)}`;
+      add.href = `minecraft://?addExternalServer=${encodeURIComponent('Musafir SMP')}|${encodeURIComponent(ip)}:${encodeURIComponent(port)}`;
+    } else {
+      join.style.display = 'none';
+      add.style.display = 'none';
+    }
+
+    document.getElementById('copy').addEventListener('click', async () => {
+      const button = document.getElementById('copy');
+      try {
+        await navigator.clipboard.writeText(addr);
+        button.textContent = 'Copied!';
+        setTimeout(() => { button.textContent = 'Copy address'; }, 1500);
+      } catch {
+        window.prompt('Copy address', addr);
+      }
+    });
+  </script>
+</body>
+</html>
