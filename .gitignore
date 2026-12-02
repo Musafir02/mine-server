@@ -1,3 +1,8 @@
 server/
 *.zip
 bds.zip
+
+bedrocknode-token.txt
+tunnel.log
+tunnel.pid
+nethernet-client
