@@ -334,7 +334,7 @@ jobs:
         env:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
           BACKUP_PAT: ${{ secrets.BACKUP_PAT }}
-          BACKUP_EVERY_MINUTES: "15"
+          BACKUP_EVERY_MINUTES: "10"
         run: |
           set -uo pipefail
           mkdir -p logs
@@ -400,6 +400,9 @@ jobs:
             tail -n 60 logs/waterdog.log || true
           fi
 
+          # Mark that the world was actually online; the shutdown backup only runs then.
+          touch .server-ready
+
           # Tell the bot the server is reachable.
           publish_status online
 
@@ -418,6 +421,35 @@ jobs:
         run: |
           docker stop playit >/dev/null 2>&1 || true
           docker logs playit 2>&1 | tail -n 50 || true
+
+      - name: Backup world on shutdown
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_PAT }}
+        run: |
+          set -uo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "BACKUP_PAT missing; skipping shutdown backup."
+            exit 0
+          fi
+          if [ ! -d server/worlds ]; then
+            echo "No world directory; skipping shutdown backup."
+            exit 0
+          fi
+          if [ ! -f .server-ready ]; then
+            echo "Server never became ready; not overwriting the existing backup."
+            exit 0
+          fi
+          out="$(mktemp -d)"
+          (cd server && zip -qr "$out/world-latest.zip" worlds)
+          stamp="$(date -u +%Y%m%d-%H%M%S)"
+          cp "$out/world-latest.zip" "$out/world-$stamp.zip"
+          gh release view world-backup --repo "$BACKUP_REPO" >/dev/null 2>&1 || \
+            gh release create world-backup --repo "$BACKUP_REPO" \
+              --title "World backups" --notes "Automatic Bedrock world backups" || true
+          gh release upload world-backup "$out/world-latest.zip" --clobber --repo "$BACKUP_REPO"
+          gh release upload world-backup "$out/world-$stamp.zip" --repo "$BACKUP_REPO"
+          echo "Uploaded shutdown backup world-latest.zip and world-$stamp.zip"
 
       - name: Save world cache
         if: always() && hashFiles('server/worlds/**') != ''
