@@ -35,20 +35,37 @@ echo "Starting Bedrock server for ${SESSION_MINUTES} minutes..."
 LD_LIBRARY_PATH=. ./bedrock_server < "$FIFO" > >(tee -a logs/console.log) 2>&1 &
 BDS_PID=$!
 
-# NetherNet health checks. The local probe proves BDS signaling is up; the public
-# probe proves the playit agent is forwarding the tunnel to this runner.
-if [[ -n "${SERVER_PORT:-}" ]]; then
-  echo "Local NetherNet signaling probe: http://127.0.0.1:${SERVER_PORT}/v1/join"
-  curl -sS -m 10 "http://127.0.0.1:${SERVER_PORT}/v1/join" || echo "  local probe failed"
-fi
-if [[ -n "${JOIN_ADDRESS:-}" ]]; then
-  mkdir -p logs
-  printf '%s\n' "$JOIN_ADDRESS" > logs/join-address.txt
-  echo "Player join address: ${JOIN_ADDRESS}"
-  join_host="${JOIN_ADDRESS%:*}"
-  join_port="${JOIN_ADDRESS##*:}"
-  echo "Public NetherNet signaling probe: http://${join_host}:${join_port}/v1/join"
-  curl -sS -m 15 "http://${join_host}:${join_port}/v1/join" || echo "  public probe failed (playit agent may still be starting)"
+# Wait for BDS's own NetherNet signaling to come up before probing the tunnel.
+ready=0
+for _ in $(seq 1 180); do
+  if ! kill -0 "$BDS_PID" 2>/dev/null; then
+    echo "Bedrock server exited during startup."
+    break
+  fi
+  code="$(curl -s -o /dev/null -w '%{http_code}' -m 2 "http://127.0.0.1:19132/v1/join" || true)"
+  if [[ "$code" =~ ^[0-9]{3}$ && "$code" != "000" ]]; then
+    ready=1
+    echo "Local NetherNet signaling is up (HTTP ${code})."
+    break
+  fi
+  sleep 1
+done
+
+if (( ready == 1 )); then
+  if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+    printf '%s\n' "$JOIN_ADDRESS" > logs/join-address.txt
+    echo "Player join address: ${JOIN_ADDRESS}"
+    join_host="${JOIN_ADDRESS%:*}"
+    join_port="${JOIN_ADDRESS##*:}"
+    code="$(curl -s -o /dev/null -w '%{http_code}' -m 10 "http://${join_host}:${join_port}/v1/join" || true)"
+    if [[ "$code" =~ ^[0-9]{3}$ && "$code" != "000" ]]; then
+      echo "Public NetherNet signaling via tunnel is up (HTTP ${code})."
+    else
+      echo "WARNING: public signaling probe failed (HTTP ${code:-000}). Tunnel may still be starting."
+    fi
+  fi
+else
+  echo "WARNING: local signaling did not come up; check logs/console.log."
 fi
 
 (
