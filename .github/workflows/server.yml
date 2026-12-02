@@ -7,6 +7,10 @@ on:
         description: "Session length in minutes (1-330)"
         required: false
         default: "320"
+      restore_backup:
+        description: "World backup asset name (world-latest.zip or world-YYYYMMDD-HHMMSS.zip)"
+        required: false
+        default: "world-latest.zip"
 
 permissions:
   contents: write
@@ -85,18 +89,19 @@ jobs:
             world-
 
       - name: Restore world from release backup
-        if: steps.world-cache.outputs.cache-matched-key == ''
+        if: steps.world-cache.outputs.cache-matched-key == '' || inputs.restore_backup != 'world-latest.zip'
         env:
           GH_TOKEN: ${{ github.token }}
+          RESTORE_BACKUP: ${{ inputs.restore_backup || 'world-latest.zip' }}
         run: |
           set -euo pipefail
           mkdir -p server/worlds
-          if gh release download world-backup --repo "$GITHUB_REPOSITORY" -p world-latest.zip -D /tmp 2>/dev/null; then
+          if gh release download world-backup --repo "$GITHUB_REPOSITORY" -p "$RESTORE_BACKUP" -D /tmp 2>/dev/null; then
             rm -rf server/worlds
-            unzip -q /tmp/world-latest.zip -d server
-            echo "Restored world-latest.zip from the world-backup release."
+            unzip -q "/tmp/$RESTORE_BACKUP" -d server
+            echo "Restored $RESTORE_BACKUP from the world-backup release."
           else
-            echo "No world backup found; a fresh world will be generated."
+            echo "Backup $RESTORE_BACKUP not found; keeping the cache/fresh world."
           fi
 
       - name: Download tunnel client
