@@ -24,7 +24,8 @@ env:
   # Official source: https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-1.26.66.1.zip
   # Mirrored as a GitHub Release asset because minecraft.net downloads are unreliable from runners.
   BDS_URL: "https://github.com/Musafir02/mine-server/releases/download/bds-1.26.66.1/bedrock-server-1.26.66.1.zip"
-  TUNNEL_VERSION: "1.4.1"
+  # Patched WaterdogPE (PR #475) with stabilize_offline_identity for BDS inventory persistence.
+  WATERDOG_URL: "https://github.com/Musafir02/mine-server/releases/download/waterdog-identity-475/Waterdog.jar"
   # World backups and live status live in the private bot repository.
   BACKUP_REPO: "Musafir02/mine-bot"
 
@@ -111,114 +112,258 @@ jobs:
             echo "Backup $RESTORE_BACKUP not found; keeping cache/fresh world."
           fi
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Restore WaterdogPE jar
+        id: wd-cache
+        uses: actions/cache/restore@v4
         with:
-          go-version: "1.22"
+          path: waterdog/Waterdog.jar
+          key: waterdog-1.26.66.1-475
 
-      - name: Build tunnel client (raw UDP optional)
+      - name: Download WaterdogPE jar
+        if: steps.wd-cache.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          rm -rf tunnel-src
-          git clone --depth 1 --branch "v${TUNNEL_VERSION}" https://github.com/stonercraft420/BedrockNodeTunnel.git tunnel-src
-          cd tunnel-src
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path("client.go")
-          source = path.read_text()
-          needle = "func runRawUDPFastLane(stopCh <-chan struct{}, regionCode, controlAddr, token, localUDPIP string, localUDPDefault int) {"
-          if needle not in source:
-              raise SystemExit("runRawUDPFastLane signature not found")
-          guard = '\n\tif os.Getenv("BEDROCKNODE_DISABLE_RAW_UDP") == "1" {\n\t\treturn\n\t}'
-          if "BEDROCKNODE_DISABLE_RAW_UDP" not in source:
-              source = source.replace(needle, needle + guard, 1)
-              path.write_text(source)
-          PY
-          go build -trimpath -ldflags "-s -w" -o ../nethernet-client client.go
-          cd ..
-          chmod +x nethernet-client
-          ./nethernet-client -version
-          grep -n "BEDROCKNODE_DISABLE_RAW_UDP" tunnel-src/client.go
+          mkdir -p waterdog
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$WATERDOG_URL" -o waterdog/Waterdog.jar
 
-      - name: Start tunnel and resolve public endpoint
+      - name: Save WaterdogPE jar
+        if: steps.wd-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: waterdog/Waterdog.jar
+          key: waterdog-1.26.66.1-475
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Configure playit NetherNet tunnel
         env:
-          BEDROCKNODE_TOKEN: ${{ secrets.BEDROCKNODE_TOKEN }}
-          BEDROCKNODE_NODE: ${{ vars.BEDROCKNODE_NODE || 'ASIA' }}
-          BEDROCKNODE_DISABLE_RAW_UDP: "0"
+          PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
         run: |
           set -euo pipefail
-          if [ -z "${BEDROCKNODE_TOKEN:-}" ]; then
-            echo "::error::BEDROCKNODE_TOKEN repo secret missing. Create a free Bedrock Node tunnel, then copy its Token File value into the secret."
+          if [ -z "${PLAYIT_SECRET:-}" ]; then
+            echo "::error::PLAYIT_SECRET repo secret missing. Copy a new agent secret from the playit dashboard."
             exit 1
           fi
 
-          rm -f tunnel.log tunnel.pid
-          setsid ./nethernet-client \
-            -token "$BEDROCKNODE_TOKEN" \
-            -node "${BEDROCKNODE_NODE:-ASIA}" \
-            -local-http 127.0.0.1:19132 \
-            -local-udp-ip 127.0.0.1 \
-            > tunnel.log 2>&1 < /dev/null &
-          echo $! > tunnel.pid
+          curl -sS --fail-with-body \
+            -X POST \
+            -H "Authorization: Agent-Key ${PLAYIT_SECRET}" \
+            -H "Accept: application/json" \
+            -H "Content-Type: application/json" \
+            -d '{}' \
+            "https://api.playit.gg/v1/tunnels/list" \
+            -o tunnels.json
 
-          # Headless mode prints the assigned endpoint plus UDP fast-lane
-          # diagnostics. JSON mode suppresses exactly the lines we need here.
-          for _ in $(seq 1 90); do
-            if grep -q 'Assigned TCP' tunnel.log 2>/dev/null; then break; fi
-            if grep -q 'ACTION REQUIRED' tunnel.log 2>/dev/null; then
-              echo "::error::Tunnel token was not accepted. The client generated a new claim code instead. Check BEDROCKNODE_TOKEN and BEDROCKNODE_NODE."
-              tail -n 80 tunnel.log || true
-              exit 1
-            fi
-            if ! kill -0 "$(cat tunnel.pid)" 2>/dev/null; then
-              echo "::error::Tunnel client exited before the handshake."
-              tail -n 80 tunnel.log || true
-              exit 1
-            fi
-            sleep 2
-          done
-
-          if ! grep -q 'Assigned TCP' tunnel.log 2>/dev/null; then
-            echo "::error::Tunnel handshake timed out after 180s."
-            tail -n 80 tunnel.log || true
+          if ! jq -e '.status == "success"' tunnels.json >/dev/null; then
+            echo "::error::playit API returned an error."
+            jq '.' tunnels.json
             exit 1
           fi
 
-          hs="$(grep 'Assigned TCP' tunnel.log | tail -n1)"
-          public_ip="$(sed -nE 's/.*Assigned TCP ([0-9.]+):[0-9]+.*/\1/p' <<<"$hs" | head -n1)"
-          tcp_port="$(sed -nE 's/.*Assigned TCP [0-9.]+:([0-9]+).*/\1/p' <<<"$hs" | head -n1)"
-          udp_start="$(sed -nE 's/.*UDP ([0-9]+)-([0-9]+).*/\1/p' <<<"$hs" | head -n1)"
-          udp_end="$(sed -nE 's/.*UDP ([0-9]+)-([0-9]+).*/\2/p' <<<"$hs" | head -n1)"
-
-          if ! [[ "$public_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tunnel returned no public IPv4 address: $hs"
-            exit 1
-          fi
-          if ! [[ "$tcp_port" =~ ^[0-9]+$ && "$udp_start" =~ ^[0-9]+$ && "$udp_end" =~ ^[0-9]+$ ]]; then
-            echo "::error::Tunnel returned invalid ports: $hs"
+          tunnel_id="$(jq -r '.data.tunnels[] | select(.tunnel_type == "nethernet-with-signaling") | .id' tunnels.json | head -n1)"
+          if [ -z "$tunnel_id" ]; then
+            echo "::error::No nethernet-with-signaling tunnel found for this agent. Create a Minecraft Bedrock (NetherNet) tunnel in playit.gg and assign it to this agent."
             exit 1
           fi
 
-          # Public and local UDP ports are the same numbers on this tunnel. BDS
-          # binds them locally and advertises the hub's public IP to clients.
-          sed -i -E '/^server-udp-ports=/d' server/server.properties
-          echo "server-udp-ports=${public_ip}:${udp_start}-${udp_end}:${udp_start}-${udp_end}" >> server/server.properties
+          local_port="$(jq -r --arg id "$tunnel_id" '.data.tunnels[] | select(.id == $id) | .origin.details.config_data.fields[] | select(.name == "local_port") | .value' tunnels.json | head -n1)"
+          public_ip="$(jq -r --arg id "$tunnel_id" '.data.tunnels[] | select(.id == $id) | .public_allocations[] | select(.type == "PortAllocation") | .details.ip' tunnels.json | head -n1)"
+          public_port="$(jq -r --arg id "$tunnel_id" '.data.tunnels[] | select(.id == $id) | .public_allocations[] | select(.type == "PortAllocation") | .details.port' tunnels.json | head -n1)"
+          join_host="$(jq -r --arg id "$tunnel_id" '.data.tunnels[] | select(.id == $id) | .connect_addresses[] | select(.type == "auto") | .value.address' tunnels.json | head -n1)"
+
+          if ! [[ "$local_port" =~ ^[0-9]+$ ]]; then
+            echo "::error::playit tunnel has no local port."
+            jq '.' tunnels.json
+            exit 1
+          fi
+
+          if [[ "$join_host" == *":"* ]]; then
+            join_address="$join_host"
+          elif [[ "$public_port" =~ ^[0-9]+$ && "$public_port" != "0" ]]; then
+            join_address="${join_host}:${public_port}"
+          else
+            join_address="${join_host}:19132"
+          fi
 
           {
-            echo "SERVER_PORT=19132"
-            echo "JOIN_ADDRESS=${public_ip}:${tcp_port}"
+            echo "TUNNEL_LOCAL_PORT=${local_port}"
+            echo "TUNNEL_PUBLIC_IP=${public_ip:-}"
+            echo "TUNNEL_PUBLIC_PORT=${public_port:-}"
+            echo "JOIN_ADDRESS=${join_address}"
           } >> "$GITHUB_ENV"
 
-          {
-            echo "### Server ready"
-            echo ""
-            echo "- Join address: \`${public_ip}:${tcp_port}\`"
-            echo "- Tunnel hub: \`${BEDROCKNODE_NODE:-ASIA}\`"
-            echo "- UDP media: \`${public_ip}:${udp_start}-${udp_end}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f tunnels.json
 
-          echo "::notice title=Player join address::${public_ip}:${tcp_port}"
-          echo "Tunnel handshake: $hs"
+          echo "Tunnel local port (WaterdogPE listener): ${local_port}"
+          echo "Join address: ${join_address}"
+          echo "::notice title=Player join address::${join_address}"
+
+      - name: Start playit agent
+        env:
+          PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
+        run: |
+          if [ -z "$PLAYIT_SECRET" ]; then
+            echo "::error::PLAYIT_SECRET repo secret missing."
+            exit 1
+          fi
+          docker run -d --name playit --restart unless-stopped --network host \
+            -e SECRET_KEY="$PLAYIT_SECRET" ghcr.io/playit-cloud/playit-agent:latest
+          sleep 10
+          docker logs playit 2>&1 | tail -n 30 || true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install manager dependencies
+        run: |
+          pip install -r manager/requirements.txt
+          pip install pyyaml
+
+      - name: Generate WaterdogPE config
+        env:
+          WATERDOG_NXS_TOKEN: ${{ secrets.WATERDOG_NXS_TOKEN }}
+          WATERDOG_NXS_ENDPOINT: ${{ secrets.WATERDOG_NXS_ENDPOINT || 'https://nethernet.playit.gg' }}
+          TUNNEL_LOCAL_PORT: ${{ env.TUNNEL_LOCAL_PORT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WATERDOG_NXS_TOKEN:-}" ]; then
+            echo "::error::WATERDOG_NXS_TOKEN secret missing. Copy the NetherNet token from playit tunnel Configuration help -> WaterdogPE tab."
+            exit 1
+          fi
+
+          cd waterdog
+          # Run the jar once so it generates the full default config.yml, then merge our sections.
+          java -Xms256M -Xmx1G \
+            -Dio.netty.tryReflectionSetAccessible=true \
+            --add-opens java.base/jdk.internal.misc=ALL-UNNAMED \
+            -jar Waterdog.jar > gen.log 2>&1 &
+          GEN_PID=$!
+          sleep 18
+          kill "$GEN_PID" 2>/dev/null || true
+          wait "$GEN_PID" 2>/dev/null || true
+
+          python3 - <<'PY'
+          import os, yaml
+          path = "config.yml"
+          cfg = {}
+          try:
+              with open(path, "r", encoding="utf-8") as f:
+                  cfg = yaml.safe_load(f) or {}
+          except FileNotFoundError:
+              pass
+          cfg = dict(cfg)
+
+          listener = dict(cfg.get("listener") or {})
+          listener["host"] = "0.0.0.0:{}".format(os.environ["TUNNEL_LOCAL_PORT"])
+          listener["max_players"] = 10
+          listener["priorities"] = ["vanilla"]
+          listener.setdefault("name", "Musafir SMP")
+          listener.setdefault("motd", "Musafir SMP")
+          cfg["listener"] = listener
+
+          servers = dict(cfg.get("servers") or {})
+          servers["vanilla"] = {
+              "address": "127.0.0.1:19142",
+              "public_address": "127.0.0.1:19142",
+              "server_type": "nethernet",
+          }
+          cfg["servers"] = servers
+
+          net = dict(cfg.get("nethernet") or {})
+          net["enabled"] = True
+          net["signaling_mode"] = "nxs"
+          net["signaling_port"] = 0
+          net["udp_port"] = 0
+          net["nxs"] = {
+              "endpoint": os.environ["WATERDOG_NXS_ENDPOINT"],
+              "token": os.environ["WATERDOG_NXS_TOKEN"],
+          }
+          cfg["nethernet"] = net
+
+          cfg["online_mode"] = True
+          cfg["upstream_encryption"] = True
+          cfg["use_login_extras"] = False
+          cfg["enable_edu_features"] = False
+          cfg["stabilize_offline_identity"] = True
+
+          with open(path, "w", encoding="utf-8") as f:
+              yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
+          print("config.yml written")
+          print("listener.host =", listener["host"])
+          print("signaling_mode =", net["signaling_mode"])
+          print("nxs.endpoint =", net["nxs"]["endpoint"])
+          print("stabilize_offline_identity =", cfg["stabilize_offline_identity"])
+          PY
+
+      - name: Run server manager + WaterdogPE
+        env:
+          SESSION_MINUTES: ${{ inputs.session_minutes }}
+          BACKUP_PAT: ${{ secrets.BACKUP_PAT }}
+          BACKUP_EVERY_MINUTES: "30"
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+
+          # Start BDS through the manager in the background.
+          SESSION_MINUTES="${SESSION_MINUTES}" BACKUP_PAT="$BACKUP_PAT" BACKUP_EVERY_MINUTES="${BACKUP_EVERY_MINUTES}" \
+            python manager/runner.py > logs/manager.log 2>&1 &
+          MANAGER_PID=$!
+
+          # Wait for BDS.
+          bds_up=0
+          for _ in $(seq 1 150); do
+            if grep -q "Server started" logs/manager.log 2>/dev/null; then bds_up=1; break; fi
+            if ! kill -0 "$MANAGER_PID" 2>/dev/null; then
+              echo "::error::Manager (BDS) exited during startup."
+              tail -n 100 logs/manager.log || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if (( bds_up != 1 )); then
+            echo "::error::BDS did not report Server started in time."
+            tail -n 100 logs/manager.log || true
+            exit 1
+          fi
+          echo "BDS is up on 127.0.0.1:19142"
+
+          # Start WaterdogPE.
+          (cd waterdog && java -Xms256M -Xmx1G \
+            -Dio.netty.tryReflectionSetAccessible=true \
+            --add-opens java.base/jdk.internal.misc=ALL-UNNAMED \
+            -jar Waterdog.jar) > logs/waterdog.log 2>&1 &
+          WATERDOG_PID=$!
+
+          registered=0
+          for _ in $(seq 1 150); do
+            if grep -qi "Registered with the external signaling service" logs/waterdog.log 2>/dev/null; then registered=1; break; fi
+            if ! kill -0 "$WATERDOG_PID" 2>/dev/null; then
+              echo "::error::WaterdogPE exited during startup."
+              tail -n 100 logs/waterdog.log || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if (( registered != 1 )); then
+            echo "::error::WaterdogPE did not register with the signaling service in time."
+            tail -n 120 logs/waterdog.log || true
+            kill "$MANAGER_PID" 2>/dev/null || true
+            exit 1
+          fi
+          echo "WaterdogPE registered with playit"
+
+          wait "$MANAGER_PID"
+          EXIT_CODE=$?
+          echo "Manager exited with code $EXIT_CODE"
+
+          kill "$WATERDOG_PID" 2>/dev/null || true
+          wait "$WATERDOG_PID" 2>/dev/null || true
+          exit "$EXIT_CODE"
 
       - name: Publish status
         if: success()
@@ -236,31 +381,11 @@ jobs:
             gh release create status --repo "$BACKUP_REPO" --title "Server status" --notes "Live join address for the bot"
           gh release upload status status.json --clobber --repo "$BACKUP_REPO"
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install manager dependencies
-        run: pip install -r manager/requirements.txt
-
-      - name: Run server manager
-        env:
-          SESSION_MINUTES: ${{ inputs.session_minutes }}
-          BACKUP_PAT: ${{ secrets.BACKUP_PAT }}
-          BACKUP_EVERY_MINUTES: "30"
-        run: python manager/runner.py
-
-      - name: Stop tunnel
+      - name: Stop playit
         if: always()
         run: |
-          if [ -f tunnel.pid ]; then
-            kill "$(cat tunnel.pid)" 2>/dev/null || true
-            sleep 2
-            kill -9 "$(cat tunnel.pid)" 2>/dev/null || true
-          fi
-          echo "----- tunnel.log (tail) -----"
-          tail -n 100 tunnel.log 2>/dev/null || true
+          docker stop playit >/dev/null 2>&1 || true
+          docker logs playit 2>&1 | tail -n 50 || true
 
       - name: Save world cache
         if: always() && hashFiles('server/worlds/**') != ''
@@ -277,7 +402,6 @@ jobs:
           path: |
             logs/
             server/logs/console.log
-            tunnel.log
             status.json
           retention-days: 7
           if-no-files-found: ignore
