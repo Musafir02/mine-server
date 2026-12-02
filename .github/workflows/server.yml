@@ -28,7 +28,7 @@ jobs:
 
       - name: Download BDS ${{ env.BDS_VERSION }}
         run: |
-          curl -fsSL "$BDS_URL" -o bds.zip
+          curl -fL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors "$BDS_URL" -o bds.zip
           mkdir -p server
           unzip -q bds.zip -d server
           chmod +x server/bedrock_server
