@@ -192,6 +192,7 @@ jobs:
 
       - name: Publish status
         if: success()
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -230,6 +231,7 @@ jobs:
 
       - name: Upload world backup to release
         if: always() && hashFiles('server/worlds/**') != ''
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
