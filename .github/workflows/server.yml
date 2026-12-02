@@ -311,7 +311,9 @@ jobs:
               "webrtc_port": 0,
               "signaling": signaling,
           }
-          cfg["online_mode"] = True
+          # Offline mode: do not require Xbox sign-in, so cracked/modded clients can join.
+          # Trade-off: anyone with the address can join under any name.
+          cfg["online_mode"] = False
           cfg["upstream_encryption"] = True
           cfg["use_login_extras"] = False
           cfg["enable_edu_features"] = False
