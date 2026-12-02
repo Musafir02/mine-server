@@ -114,6 +114,11 @@ jobs:
           # the public address and the UDP block assigned to this tunnel.
           for _ in $(seq 1 90); do
             if grep -q '"event":"handshake"' tunnel.log 2>/dev/null; then break; fi
+            if grep -q '"event":"claim_required"' tunnel.log 2>/dev/null; then
+              echo "::error::Tunnel token was not accepted. The client generated a new claim code instead. Check BEDROCKNODE_TOKEN and BEDROCKNODE_NODE."
+              tail -n 80 tunnel.log || true
+              exit 1
+            fi
             if ! kill -0 "$(cat tunnel.pid)" 2>/dev/null; then
               echo "::error::Tunnel client exited before the handshake."
               tail -n 80 tunnel.log || true
