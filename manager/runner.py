@@ -84,15 +84,25 @@ def ensure_release(tag: str, title: str) -> None:
 
 
 def repackage_backup(backup_zip: Path, world_name: str, out_zip: Path) -> None:
-    """Turn a manager backup zip into `worlds/<world_name>/...`."""
+    """Turn a manager backup zip into `worlds/<world_name>/...`.
+
+    The manager zips one top-level directory (the backup name) whose contents
+    are the world files. Older/other layouts may instead contain a directory
+    literally named `world_name`, so both are supported.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(backup_zip) as archive:
             archive.extractall(tmp)
 
+        top_level_dirs = [path for path in Path(tmp).iterdir() if path.is_dir()]
         candidates = [path for path in Path(tmp).rglob(world_name) if path.is_dir()]
-        if not candidates:
-            raise RuntimeError(f"world directory {world_name!r} not found in {backup_zip.name}")
-        world_dir = candidates[0]
+
+        if len(top_level_dirs) == 1:
+            world_dir = top_level_dirs[0]
+        elif candidates:
+            world_dir = candidates[0]
+        else:
+            raise RuntimeError(f"world directory not found in {backup_zip.name}")
 
         with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in world_dir.rglob("*"):
