@@ -156,6 +156,7 @@ def find(
     port: int,
     type_words: tuple[str, ...],
     exclude_words: tuple[str, ...] = (),
+    create_name: str = "",
 ) -> tuple[dict | None, list[dict]]:
     ignored: list[dict] = []
     if exclude_words:
@@ -173,6 +174,15 @@ def find(
             tunnel
             for tunnel in tunnels
             if str(tunnel.get("name") or "") == configured_name
+        ]
+        if len(named) == 1:
+            return named[0], ignored
+
+    if create_name:
+        named = [
+            tunnel
+            for tunnel in tunnels
+            if str(tunnel.get("name") or "") == create_name
         ]
         if len(named) == 1:
             return named[0], ignored
@@ -199,28 +209,28 @@ def create_tunnel(
     *,
     label: str,
     name: str,
-    tunnel_type: str,
     protocol: str,
     port: int,
 ) -> None:
     agent = agent_id(secret)
     payload = {
         "name": name,
-        "tunnel_type": tunnel_type,
-        "port_type": protocol,
-        "port_count": 1,
-        "enabled": True,
-        "alloc": None,
-        "firewall_id": None,
-        "proxy_protocol": None,
+        "ports": {"type": f"custom-{protocol}", "details": port},
         "origin": {
             "type": "agent",
             "data": {
                 "agent_id": agent,
-                "local_ip": "127.0.0.1",
-                "local_port": port,
+                "config": {
+                    "fields": [
+                        {"name": "local_ip", "value": "127.0.0.1"},
+                        {"name": "local_port", "value": str(port)},
+                    ]
+                },
             },
         },
+        "enabled": True,
+        "alloc": None,
+        "firewall_id": None,
     }
     print(f"creating {label} tunnel {name!r} (local {protocol.upper()} {port})")
     response = api_post(CREATE_URL, secret, payload)
@@ -236,7 +246,6 @@ def ensure_tunnel(
     configured_name: str,
     port: int,
     type_words: tuple[str, ...],
-    tunnel_type: str,
     protocol: str,
     create_name: str,
 ) -> dict:
@@ -247,6 +256,7 @@ def ensure_tunnel(
         port=port,
         type_words=type_words,
         exclude_words=("nethernet",),
+        create_name=create_name,
     )
     if found:
         return found
@@ -266,7 +276,6 @@ def ensure_tunnel(
         secret,
         label=label,
         name=configured_name or create_name,
-        tunnel_type=tunnel_type,
         protocol=protocol,
         port=port,
     )
@@ -281,6 +290,7 @@ def ensure_tunnel(
             port=port,
             type_words=type_words,
             exclude_words=("nethernet",),
+            create_name=create_name,
         )
         if found and connect_address(found):
             return found
@@ -310,7 +320,6 @@ def main() -> int:
         configured_name=os.environ.get("PLAYIT_JAVA_TUNNEL", "").strip(),
         port=JAVA_PORT,
         type_words=("java",),
-        tunnel_type="minecraft-java",
         protocol="tcp",
         create_name="Minecraft Java",
     )
@@ -320,7 +329,6 @@ def main() -> int:
         configured_name=os.environ.get("PLAYIT_BEDROCK_TUNNEL", "").strip(),
         port=BEDROCK_PORT,
         type_words=("bedrock",),
-        tunnel_type="minecraft-bedrock",
         protocol="udp",
         create_name="Minecraft Bedrock RakNet",
     )
