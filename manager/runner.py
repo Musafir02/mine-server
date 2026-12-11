@@ -69,8 +69,14 @@ GH_HEADERS = {
 }
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-JOIN_RE = re.compile(r"\]:\s*(\S+) joined the game\s*$")
-LEAVE_RE = re.compile(r"\]:\s*(\S+) left the game\s*$")
+# 26.3 no longer prints the old "]: Name joined the game" line reliably; it
+# logs "Name[/ip:port] logged in with entity id ..." instead. Match every
+# known shape, anchored so player chat cannot fake a join/leave.
+_NAME = r"([A-Za-z0-9_.\-]{1,32})"
+JOIN_RE = re.compile(r"(?:^|:\s*|\)\s*)" + _NAME + r" joined the game\s*$")
+LOGIN_RE = re.compile(_NAME + r"\[[^\]]*\] logged in with entity id")
+LEAVE_RE = re.compile(r"(?:^|:\s*|\)\s*)" + _NAME + r" left the game\s*$")
+DISCONNECT_RE = re.compile(_NAME + r" lost connection:")
 LIST_RE = re.compile(r"There are (\d+) of a max of \d+ players online")
 READY_MARKER = 'For help, type "help"'
 
@@ -214,30 +220,35 @@ def handle_line(line: str) -> None:
         last_player_count = int(listed.group(1))
         list_result.set()
 
-    joined = JOIN_RE.search(line)
+    joined = JOIN_RE.search(line) or LOGIN_RE.search(line)
     if joined:
         name = joined.group(1).strip()
         if name:
             with state_lock:
-                if name not in players:
+                already_online = name in players
+                if not already_online:
                     players.append(name)
                 last_nonempty = time.time()
-            add_event("join", name)
-            log(f"player joined: {name}")
-            sync_ops()
+            if not already_online:
+                add_event("join", name)
+                log(f"player joined: {name}")
+                sync_ops()
         return
 
-    left = LEAVE_RE.search(line)
+    left = LEAVE_RE.search(line) or DISCONNECT_RE.search(line)
     if left:
         name = left.group(1).strip()
         if name:
             with state_lock:
-                if name in players:
+                was_online = name in players
+                if was_online:
                     players.remove(name)
                 opped.discard(name)
-                last_nonempty = time.time()
-            add_event("leave", name)
-            log(f"player left: {name}")
+                if was_online:
+                    last_nonempty = time.time()
+            if was_online:
+                add_event("leave", name)
+                log(f"player left: {name}")
 
 
 def stop_server() -> None:

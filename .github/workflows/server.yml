@@ -52,7 +52,6 @@ env:
   GEYSER_URL: "https://cdn.modrinth.com/data/wKkoqHrH/versions/fooIfQ60/Geyser-Fabric-2.12.2-b1333.jar"
   FLOODGATE_URL: "https://cdn.modrinth.com/data/bWrNNfkb/versions/m9eO07Zi/Floodgate-Fabric-2.2.7-b69.jar"
   LITHIUM_URL: "https://cdn.modrinth.com/data/gvQqBUqZ/versions/W9og9eYF/lithium-fabric-0.26.6%2Bmc26.3.jar"
-  KRYPTON_URL: "https://cdn.modrinth.com/data/fQEb0iXm/versions/UugdIYJw/krypton-0.3.2.jar"
   FERRITECORE_URL: "https://cdn.modrinth.com/data/uXXizFIs/versions/d5ddUdiB/ferritecore-9.0.0-fabric.jar"
 
   # Geyser reads these as config overrides; no config.yml has to be committed.
@@ -134,8 +133,6 @@ jobs:
             -o "$SERVER_DIR/mods/Floodgate-Fabric.jar"
           curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$LITHIUM_URL" \
             -o "$SERVER_DIR/mods/lithium.jar"
-          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$KRYPTON_URL" \
-            -o "$SERVER_DIR/mods/krypton.jar"
           curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$FERRITECORE_URL" \
             -o "$SERVER_DIR/mods/ferritecore.jar"
           ls -lh "$SERVER_DIR/mods"

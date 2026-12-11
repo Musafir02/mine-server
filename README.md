@@ -26,7 +26,7 @@ runner pe chalta hai (4 vCPU / 16 GB / 14 GB SSD).
 | Loader | Fabric Loader **0.20.1** |
 | Bridge | **Geyser-Fabric 2.12.2-b1333** |
 | Auth bridge | **Floodgate-Fabric 2.2.7-b69** |
-| Performance | Lithium, Krypton, FerriteCore |
+| Performance | Lithium, FerriteCore |
 | Host | GitHub Actions `ubuntu-latest`, Java 25 |
 | Tunnel | playit.gg — Java TCP 25565 + Bedrock UDP 19132 |
 | Backups | Private `mine-bot` releases, tag `java-world-backup` |
@@ -146,13 +146,12 @@ Server-side only, PC clients vanilla 26.3 se join kar sakte hain:
 - Fabric API
 - Geyser-Fabric + Floodgate-Fabric
 - Lithium (game logic)
-- Krypton (networking)
 - FerriteCore (memory)
 
 Content mods (custom blocks/items/entities) abhi mat daalo — Bedrock clients pe
 render/behaviour galat aata hai. Voice chat mods bhi Bedrock pe nahi chalenge.
 
-`view-distance=8`, `simulation-distance=6`, `max-players=12`. 4-core public
+`view-distance=6`, `simulation-distance=4`, `max-players=12`. 4-core public
 runner pe 10 players + Geyser realistic hai.
 
 ## Geyser config
