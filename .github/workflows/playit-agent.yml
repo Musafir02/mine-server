@@ -1,8 +1,13 @@
-name: playit agent
+name: playit agent (tunnel setup)
 
-# Keeps a playit agent online so a NetherNet (Minecraft Bedrock Dedicated Server)
-# tunnel can be created in the playit dashboard and attached to THIS agent.
-# Numeric inputs only: no user text ever reaches the shell.
+# Keeps a playit agent online so both crossplay tunnels can be created and
+# attached to it from the dashboard:
+#   - Minecraft Java    -> local TCP 25565
+#   - Minecraft Bedrock -> local UDP 19132
+#
+# The server workflow starts the same agent (same PLAYIT_SECRET) on its own.
+# Use this workflow only when you need to create or inspect tunnels; numeric
+# input only, so no user text ever reaches the shell.
 on:
   workflow_dispatch:
     inputs:
@@ -57,7 +62,7 @@ jobs:
           echo "----- playit agent log -----"
           docker logs playit 2>&1 | tail -n 40 || true
 
-      - name: Keep agent online (create your tunnel now)
+      - name: Keep agent online (create both tunnels now)
         env:
           PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
           MINUTES: ${{ steps.mins.outputs.value }}
@@ -80,7 +85,7 @@ jobs:
             fi
             if [ "$count" != "0" ] && [ "$count" != "?" ]; then
               echo "----- tunnel(s) detected on this agent -----"
-              jq '.data.tunnels[] | {id, name, tunnel_type, nethernet_token, connect_addresses, origin}' tunnels.json || true
+              jq -r '.data.tunnels[] | "  - name=\(.name // "?") type=\(.tunnel_type // "?") local_port=\((.origin.details.config_data.fields // []) | map(select(.name == "local_port")) | first | .value // "?")"' tunnels.json || true
               echo "-------------------------------------------"
             fi
             sleep 20

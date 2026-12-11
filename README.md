@@ -1,142 +1,226 @@
-# Musafir SMP — Bedrock Server on GitHub Actions
+# Musafir SMP — Java + Bedrock Crossplay on GitHub Actions
 
-Bedrock-only Minecraft server (Android **1.26.66.1**) jo GitHub Actions pe chalta hai. Server lifecycle aur online world backups **colby-campbell/bedrock-server-manager** ke core se chalte hain; tunnel **Bedrock Node** ka hai; Discord control alag private repo **`mine-bot`** se hota hai.
+Ek hi Minecraft world, do editions:
 
-> **No WaterdogPE, no playit.** Bedrock Node raw TCP + UDP forward karta hai, isliye BDS apna NetherNet signaling khud chalata hai. Xbox auth, XUID, whitelist aur inventory sab vanilla BDS handle karta hai.
+```
+PC / Java 26.3        ──TCP 25565──────────┐
+                                           ├── Fabric server (world/)
+Android / Bedrock 1.26.66.1 ──UDP 19132── Geyser-Fabric
+                                           │
+                                    Floodgate (online mode)
+```
+
+PC wale normal Java address se aate hain, phone wale Bedrock address se. Dono
+ek hi server, same world, same chat. Server GitHub Actions ke **public repo**
+runner pe chalta hai (4 vCPU / 16 GB / 14 GB SSD).
+
+> **Purana BDS world yahan direct nahi khulega.** `worlds/Bedrock level` Java
+> ke `world/` format me nahi hai. Fresh world se start karo. Purana progress
+> chahiye to Amulet/Chunker se convert kar sakte ho, par conversion lossy hai.
 
 ## Stack
 
 | Part | Kya use ho raha hai |
 |---|---|
-| Server | Bedrock Dedicated Server **1.26.66.1**, `transport=nethernet` |
-| Host | GitHub Actions (`ubuntu-latest`) |
-| Manager | `manager/` — colby-campbell/bedrock-server-manager core (GPL-3.0) |
-| Tunnel | **Bedrock Node Tunnel** v1.4.1, 1× TCP + 4× UDP NetherNet block |
-| World backups | `mine-bot` private GitHub Releases (`world-backup` tag) |
-| Control | Discord bot in `mine-bot`, running on Render free |
+| Minecraft | Java Edition **26.3** (Fabric) |
+| Loader | Fabric Loader **0.20.1** |
+| Bridge | **Geyser-Fabric 2.12.2-b1333** |
+| Auth bridge | **Floodgate-Fabric 2.2.7-b69** |
+| Performance | Lithium, Krypton, FerriteCore |
+| Host | GitHub Actions `ubuntu-latest`, Java 25 |
+| Tunnel | playit.gg — Java TCP 25565 + Bedrock UDP 19132 |
+| Backups | Private `mine-bot` releases, tag `java-world-backup` |
+| Control | Discord bot in `mine-bot` (Render free) |
 
 ## Repos
 
 ```
 projects/mine/
-  mine-server/   # ye repo — BDS, manager, tunnel, Actions workflow
-  mine-bot/      # private — Discord bot, world backups, status release
+  mine-server/   # ye repo — workflow, Fabric server, Geyser, tunnel, backups
+  mine-bot/      # private — Discord bot, status + world backups
 ```
 
-## Setup (one-time)
+## One-time setup
 
-### 1. Bedrock Node token
+### 1. playit tunnels (do chahiye)
 
-1. [bedrocknode.net](https://bedrocknode.net) → **Create Free Tunnel Account**.
-2. Region: **Asia-Pacific (Singapore Hub)**; type: **Vanilla Bedrock (1 TCP + 4 UDP)**.
-3. Dashboard → **🔑 Token File** → token copy karo.
-4. `mine-server` repo → **Settings → Secrets and variables → Actions → New repository secret**:
-   - `BEDROCKNODE_TOKEN` = token
+`PLAYIT_SECRET` repo secret pehle se hai. Tunnels banane ke liye:
 
-Optional variable `BEDROCKNODE_NODE` (default `ASIA`).
+1. Actions → **playit agent (tunnel setup)** → Run workflow (330 min).
+2. [playit.gg](https://playit.gg) dashboard → agent → **Add tunnel**:
+   - **Minecraft Java** → local port **25565** (TCP)
+   - **Minecraft Bedrock** → local port **19132** (UDP)
+3. Bedrock ke liye plain **Minecraft Bedrock** type lo, **"Minecraft Bedrock
+   Dedicated Server" (NetherNet)** nahi. Geyser tunnel ke through RakNet use
+   karta hai.
+4. Tunnels create hone ke baad keep-alive workflow band ho sakta hai; server
+   workflow wahi agent khud start karta hai.
+
+Optional: tunnel names default se alag hain to repo **Variables** me
+`PLAYIT_JAVA_TUNNEL` aur `PLAYIT_BEDROCK_TUNNEL` set karo. Warna workflow local
+port (25565 / 19132) se match karta hai.
 
 ### 2. Backup PAT
 
-Ek fine-grained PAT banao:
+Fine-grained PAT banao:
 
-- `Musafir02/mine-server` — **Actions: Read and write**
-- `Musafir02/mine-bot` — **Contents: Read and write**
+- `Musafir02/mine-bot` — **Contents: Read and write** (world backups, status,
+  control)
+- `Musafir02/mine-server` — **Actions: Read and write** (bot dispatch ke liye)
 
-Isko do jagah lagao:
+`mine-server` → repo secret **`BACKUP_PAT`**. Wahi token `mine-bot` Render
+service me **`GITHUB_TOKEN`** ke roop me lagta hai.
 
-- `mine-server` → repo secret **`BACKUP_PAT`** (workflow backups/status ke liye)
-- `mine-bot` Render service → env **`GITHUB_TOKEN`** (bot dispatch + backups ke liye)
+### 3. Auth mode
 
-### 3. Discord bot
+Workflow input `auth_mode`:
 
-`mine-bot/README.md` follow karo: Discord token, Render free web service, UptimeRobot keep-alive. Bot commands: `!start`, `!stop`, `!restart`, `!switch`, `!status`, `!address`, `!backups`.
+| Mode | Kiske liye | Server |
+|---|---|---|
+| `offline` (default) | Cracked/offline Java + Bedrock clients | `online-mode=false`, Geyser `auth-type=offline` |
+| `online` | Legit Microsoft/Xbox accounts | `online-mode=true`, Geyser `auth-type=floodgate` |
+
+Tumhare purane BDS setup me cracked clients allowed the, isliye default
+**offline** hai. Legit accounts pe shift karna ho to `online` se run karo —
+Bedrock players ko Xbox sign-in karna hoga, aur unhe Java account ki zaroorat
+nahi hogi (Floodgate).
+
+Offline mode me username spoof ho sakta hai. Sirf friends ke private server ke
+liye theek hai.
 
 ## Server start
 
-1. Repo → **Actions** → **Bedrock Server** → **Run workflow**.
-2. `session_minutes` default `320` (max 330). Job timeout 355 min.
-3. Run summary me **Join address** (`IP:port`) dikhega.
-4. Phone: Minecraft → Play → Servers → Add Server → wahi IP/port.
+1. Repo → **Actions** → **Minecraft Server (Java + Bedrock)** → Run workflow.
+2. `session_minutes` default **320** (max 330). Job timeout 355 min.
+3. Run summary / log me dono addresses dikhte hain:
+   - `Java join address: host:port`
+   - `Bedrock join address: host:port`
+4. PC: Minecraft Java **26.3** → Multiplayer → Add Server.
+5. Phone: Minecraft → Play → Servers → Add Server → Bedrock address + port.
 
-`!start` bhi wahi workflow dispatch karta hai. 6h handoff: bot 300 min pe next run queue karta hai; workflow ka `concurrency: bedrock-server` group naya run tab start karta hai jab purana save karke exit kare.
+`!start` bhi wahi workflow dispatch karta hai. 6h handoff: bot 300 min pe next
+run queue karta hai; `concurrency: minecraft-server` naya run tab start karta
+hai jab purana save karke exit kare. Downtime ~3-5 min.
 
-## World backups
+### Version lock
 
-- Session ke dauraan har **30 min** online backup (`save hold` / `save query` / `save resume`).
-- Session end pe final online + offline backup.
-- Har backup `mine-bot` ke **`world-backup`** release me upload hota hai:
-  - `world-latest.zip` (latest, restore ke liye)
+- Server: **26.3**
+- PC clients: **26.3** (Modrinth instance)
+- Android Bedrock: **1.26.66.1** — Geyser ke supported range (26.40–26.70) me
+  hai
+
+Geyser ka naya build aaye to `GEYSER_URL` + version update karo. BDS ki tarah
+phone auto-update hone pe server ko same Bedrock protocol support karna chahiye.
+
+## Backups
+
+- Har **15 min** online backup: `save-off` → `save-all flush` → zip →
+  `save-on`.
+- Session end pe final backup, phir graceful `stop`.
+- Har backup me: `world/`, `world_nether/`, `world_the_end/`, aur
+  **`config/floodgate/`**.
+- Upload: private `mine-bot` repo, release tag **`java-world-backup`**
+  - `world-latest.zip` (restore ke liye)
   - `world-YYYYMMDD-HHMMSS.zip` (last 5 snapshots)
-- Restore: bot ka `!switch <backup>` ya workflow input `restore_backup`.
-- Backup zip ka layout `worlds/<level-name>/...` hai, isliye direct `server/` me unzip hota hai.
+- Restore: workflow input `restore_backup` (default `world-latest.zip`) ya bot
+  ka `!switch <backup>`.
+- Fresh world: `restore_backup=none`.
 
-`settings.toml` me `auto_update=false` hai — BDS version pinned rehta hai. Manager ka scheduled-restart thread start nahi hota; session timer `manager/runner.py` chalata hai.
+**Floodgate key kabhi delete mat karo.** `config/floodgate/key.pem` Bedrock
+players ki UUID banata hai; key badli to unka inventory/player data naya UUID
+pe chala jayega. Backup usi liye key ko bhi include karta hai.
 
-## Error code "Guardian" (join nahi ho raha)
+Agar manager crash ho jaye aur clean backup na bane, workflow ek
+`world-crash-*.zip` fallback upload karta hai. `world-latest.zip` ko crash zip
+se overwrite nahi karta.
 
-Ye server/tunnel ka error nahi hai. Client ka Microsoft/Xbox sign-in fail ho raha hai. 1.26.66 pe kuch accounts ke liye Mojang bug bhi hai (`MCPE-244692`).
+## Mods
 
-Phone pe try karo:
+Server-side only, PC clients vanilla 26.3 se join kar sakte hain:
 
-1. Minecraft → Settings → Profile → **Sign out**, phir wapas sign in.
-2. Android Settings → Apps → Minecraft → **Clear cache** (data clear mat karo).
-3. Date/time automatic; VPN, private DNS, ad-blocker off; mobile data pe test karo.
-4. Xbox privacy: "You can join multiplayer games" aur "You can play with people outside Xbox Live" = **Allow**.
-5. Kisi doosre public Bedrock server pe test karo. Wahan bhi Guardian aaye to client/account side issue hai.
+- Fabric API
+- Geyser-Fabric + Floodgate-Fabric
+- Lithium (game logic)
+- Krypton (networking)
+- FerriteCore (memory)
 
-Server side se `online-mode=false` karke bypass mat karo — XUID/whitelist/inventory toot jayega.
+Content mods (custom blocks/items/entities) abhi mat daalo — Bedrock clients pe
+render/behaviour galat aata hai. Voice chat mods bhi Bedrock pe nahi chalenge.
 
-## Whitelist
+`view-distance=8`, `simulation-distance=6`, `max-players=12`. 4-core public
+runner pe 10 players + Geyser realistic hai.
 
-Abhi `allow-list=false` hai. Enable karne ke liye:
+## Geyser config
 
-1. Server chalao, join karo, `logs/` ya run artifact me `Player connected: <Name>, xuid: <number>` dekho.
-2. `config/allowlist.json` me entry add karo:
+Workflow env overrides use karta hai, isliye koi `config.yml` commit nahi:
 
-```json
-[
-  {
-    "name": "TumharaNaam",
-    "xuid": "2535XXXXXXXXXXXX",
-    "ignoresPlayerLimit": false
-  }
-]
-```
+| Env | Value |
+|---|---|
+| `GEYSER_BEDROCK_PORT` | `19132` |
+| `GEYSER_BEDROCK_TRANSPORT` | `both` |
+| `GEYSER_BEDROCK_WEBRTC_PORT` | `19133` |
+| `GEYSER_JAVA_AUTH_TYPE` | `offline` ya `floodgate` |
+| `GEYSER_MOTD_*`, `GEYSER_GAMEPLAY_SERVER_NAME` | branding |
 
-3. `config/server.properties` me `allow-list=true` karo.
-4. Commit karo; next run se sirf whitelisted players join kar payenge.
+Geyser apni config `server/config/Geyser-Fabric/config.yml` me generate karta
+hai (env overrides file me nahi likhe jaate). Floodgate:
+`server/config/floodgate/`.
 
-Ops: `config/permissions.json` me `{"permission":"operator","xuid":"..."}`.
-
-## Important limits
-
-- **Session max ~5.5 ghante.** Bot 6h handoff queue karta hai; downtime ~3-5 min.
-- **Backups private hain**, par GitHub Releases 2GB/asset tak. Bada world ho to snapshots kam kar denge.
-- **Version lock:** phone aur BDS same version. Phone update hua to naya BDS release asset + `BDS_VERSION`/`BDS_URL` update karo.
-- **Free tunnel = 4 UDP ports shared.** 10 players tak theek, heavy load pe performance gir sakti hai. Port inactivity pe recycle ho sakta hai; har run ka address summary se lo.
-- **Bedrock Node naya project hai** (Nov 2026). Client open-source + SHA-verified, par service small team chalati hai. Down ho to tunnel badalna padega.
-- **GitHub ToS:** Actions game server hosting ke liye nahi bana; account suspension risk hai.
+`transport: both` RakNet + NetherNet dono enable karta hai. playit UDP tunnel
+RakNet carry karta hai, isliye Bedrock clients connect kar paate hain.
 
 ## Files
 
 ```
-.github/workflows/server.yml   # BDS download, tunnel, manager, cache, logs
-manager/                       # colby core (ServerRunner, ServerAutomation) + runner.py
-settings.toml                  # manager config
-config/server.properties       # BDS settings
-config/allowlist.json          # whitelist
-config/permissions.json        # ops
+.github/workflows/server.yml        # Fabric + mods + tunnel + manager
+.github/workflows/playit-agent.yml  # tunnel setup / inspection
+config/server.properties            # Java server settings
+manager/runner.py                   # process, backups, status, control
+scripts/resolve_tunnels.py          # playit -> JAVA_ADDRESS/BEDROCK_ADDRESS
+docs/join.html                      # join page (PC + phone)
 ```
 
-## Attribution
+## Limits / warnings
 
-`manager/core` aur `manager/utils` from
-[`colby-campbell/bedrock-server-manager`](https://github.com/colby-campbell/bedrock-server-manager),
-GPL-3.0 (see `manager/LICENSE`). `manager/runner.py` is the GitHub Actions
-wrapper added here.
+- **6h job limit.** 320-min session + 355-min timeout + 300-min handoff.
+- **Public runner:** 4 vCPU / 16 GB / 14 GB disk. `-Xmx6G`.
+- **GitHub Releases:** 2 GB per asset. World isse bada hua to snapshots kam
+  karo ya S3/R2 pe shift karo.
+- **playit free:** tunnels shared infra pe hain; heavy load pe performance
+  gir sakti hai.
+- **GitHub ToS:** Actions game server hosting ke liye nahi bana; account
+  suspension risk hai. Isko sirf friends ke chhote server ke liye use karo.
+- **Backups private hain**, par `mine-server` public hai — tokens kabhi commit
+  mat karo.
+
+## Troubleshooting
+
+**Phone "Unable to connect"**
+1. Bedrock address/port sahi hai? (Java address phone me mat daalo.)
+2. playit Bedrock tunnel UDP 19132 pe hai?
+3. `server/logs/latest.log` me Geyser line dekho — `Started Geyser on 0.0.0.0:19132`.
+4. Bedrock version Geyser ke supported range me hai?
+
+**"Floodgate key not found"**
+- `online` mode me pehli baar Floodgate key generate karta hai. Ek run complete
+  hone do; key backup me chali jayegi. Key missing ho to `config/floodgate/`
+  restore karo, delete mat karo.
+
+**Java players join nahi kar pa rahe**
+- PC client 26.3 hai?
+- `offline` mode me koi bhi username chalega; `online` mode me legit Microsoft
+  account chahiye.
+- Java address `host:port` dono ke saath add karo.
+
+**Server start pe mod crash**
+- `logs/manager.log` aur `server/logs/latest.log` dekho.
+- Mods pinned hain; 26.3 ke liye hi hain. Geyser/Floodgate update karte waqt
+  version match rakho.
 
 ## Security
 
-- `BEDROCKNODE_TOKEN`, `BACKUP_PAT`, Discord token kabhi commit mat karo.
-- `BACKUP_PAT` sirf `mine-server` (Actions R/W) aur `mine-bot` (Contents R/W) tak limited rakho.
-- Bot token sirf Render env me.
+- `PLAYIT_SECRET`, `BACKUP_PAT`, Discord token sirf repo secrets / Render env
+  me.
+- `BACKUP_PAT` ko sirf `mine-bot` Contents R/W aur `mine-server` Actions R/W
+  tak limit karo.
+- Public repo me world backups kabhi commit nahi hote.

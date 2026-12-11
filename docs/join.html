@@ -5,88 +5,176 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Musafir SMP — Join</title>
   <style>
-    :root { color-scheme: dark; }
+    :root {
+      color-scheme: dark;
+      --bg: #070b09;
+      --card: #111814;
+      --line: #2e4a3a;
+      --text: #e8f5e9;
+      --muted: #9fb3a6;
+      --dim: #7f9488;
+      --green: #3ddc84;
+      --green-ink: #06210f;
+      --panel: #0a0f0c;
+    }
+    * { box-sizing: border-box; }
     body {
-      margin: 0; min-height: 100vh; display: grid; place-items: center;
-      background: radial-gradient(circle at 50% 0%, #1d3b2a, #0b0f0d 65%);
-      color: #e8f5e9;
+      margin: 0; min-height: 100vh; padding: 28px 16px 40px;
+      display: grid; place-items: center;
+      background: radial-gradient(circle at 50% 0%, #1d3b2a, var(--bg) 62%);
+      color: var(--text);
       font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     }
+    main { width: min(100%, 880px); }
+    header { text-align: center; margin-bottom: 24px; }
+    h1 { margin: 0 0 6px; font-size: clamp(1.6rem, 4vw, 2.1rem); letter-spacing: .2px; }
+    .sub { margin: 0; color: var(--muted); font-size: .95rem; }
+    .grid { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .card {
-      width: min(92vw, 470px); background: #111814;
-      border: 1px solid #2e4a3a; border-radius: 16px;
-      padding: 28px; box-shadow: 0 20px 60px #0008;
+      background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+      padding: 22px; box-shadow: 0 20px 60px #0008;
     }
-    h1 { margin: 0 0 4px; font-size: 1.55rem; }
-    p { color: #9fb3a6; margin: 0 0 18px; font-size: .95rem; }
+    .tag {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-size: .72rem; font-weight: 700; letter-spacing: .12em;
+      text-transform: uppercase; color: var(--green); margin-bottom: 12px;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+    h2 { margin: 0 0 4px; font-size: 1.15rem; }
+    .edition { margin: 0 0 16px; color: var(--dim); font-size: .85rem; }
     .addr {
-      display: flex; gap: 8px; align-items: center;
-      background: #0a0f0c; border: 1px solid #2e4a3a;
-      border-radius: 10px; padding: 12px;
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 1.05rem;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+      padding: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: .95rem; overflow-wrap: anywhere; min-height: 46px;
+      display: flex; align-items: center;
     }
-    .addr span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+    .addr.missing { color: var(--dim); font-family: inherit; font-size: .88rem; }
+    .actions { display: grid; gap: 8px; margin-top: 12px; }
     button, a.btn {
-      display: block; width: 100%; box-sizing: border-box;
-      text-align: center; text-decoration: none;
-      border: 0; border-radius: 10px; padding: 14px 16px;
-      font-weight: 700; font-size: 1rem; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 100%; text-align: center; text-decoration: none;
+      border: 0; border-radius: 10px; padding: 12px 14px;
+      font-weight: 700; font-size: .95rem; cursor: pointer;
+      font-family: inherit;
     }
-    .join { background: #3ddc84; color: #06210f; margin-top: 14px; }
-    .add { background: #1f2d24; color: #cfe8d8; margin-top: 10px; }
-    .copy { background: #1f2d24; color: #cfe8d8; margin-top: 10px; }
-    .hint { margin: 16px 0 0; font-size: .85rem; color: #7f9488; line-height: 1.55; }
+    .join { background: var(--green); color: var(--green-ink); }
+    .add, .copy { background: #1f2d24; color: #cfe8d8; }
+    .add:hover, .copy:hover, .join:hover { filter: brightness(1.08); }
+    .hidden { display: none !important; }
+    .hint {
+      margin: 22px auto 0; max-width: 720px; color: var(--dim);
+      font-size: .85rem; line-height: 1.6; text-align: center;
+    }
     code { color: #cfe8d8; }
+    @media (max-width: 640px) {
+      .grid { grid-template-columns: 1fr; }
+      .card { padding: 18px; }
+    }
   </style>
 </head>
 <body>
-  <main class="card">
-    <h1>Musafir SMP</h1>
-    <p>Minecraft Bedrock 1.26.66.1 · server online</p>
+  <main>
+    <header>
+      <h1>Musafir SMP</h1>
+      <p class="sub">Java 26.3 + Bedrock 1.26.66.1 · one world, both editions</p>
+    </header>
 
-    <div class="addr"><span id="addr">loading…</span></div>
+    <div class="grid">
+      <section class="card" aria-labelledby="pc-title">
+        <div class="tag"><span class="dot"></span>PC</div>
+        <h2 id="pc-title">Java Edition</h2>
+        <p class="edition">Minecraft 26.3 · TCP</p>
+        <div id="java-addr" class="addr missing">address posted when the server is online</div>
+        <div class="actions">
+          <button class="copy" type="button" data-copy="java">Copy Java address</button>
+        </div>
+      </section>
 
-    <a id="join" class="btn join" href="#">▶ Join server</a>
-    <a id="add" class="btn add" href="#">＋ Add to server list</a>
-    <button id="copy" class="btn copy" type="button">Copy address</button>
+      <section class="card" aria-labelledby="phone-title">
+        <div class="tag"><span class="dot"></span>Phone</div>
+        <h2 id="phone-title">Bedrock Edition</h2>
+        <p class="edition">Android 1.26.66.1 · UDP</p>
+        <div id="bedrock-addr" class="addr missing">address posted when the server is online</div>
+        <div class="actions" id="bedrock-actions">
+          <a id="join" class="btn join" href="#">▶ Join server</a>
+          <a id="add" class="btn add" href="#">＋ Add to server list</a>
+          <button class="copy" type="button" data-copy="bedrock">Copy Bedrock address</button>
+        </div>
+      </section>
+    </div>
 
     <p class="hint">
-      Join button Minecraft app kholta hai (Android / Windows). Agar na khule to
-      <strong>Add to server list</strong> dabao, phir Minecraft → Play → Servers me
-      <code>Musafir SMP</code> select karo. Manual add: address niche wala, port alag.
+      PC players: Java <strong>26.3</strong> me Multiplayer → Add Server, phir
+      Java address daalo. Phone players: Bedrock address alag hai — Java address
+      phone me mat daalo. Join button Android app kholta hai; na khule to
+      <strong>Add to server list</strong> dabao.
     </p>
   </main>
 
   <script>
     const params = new URLSearchParams(location.search);
-    const ip = (params.get('ip') || '').trim();
-    const port = (params.get('port') || '').trim();
-    const valid = ip.length > 0 && port.length > 0;
-    const addr = valid ? `${ip}:${port}` : 'address missing';
 
-    document.getElementById('addr').textContent = addr;
+    let javaAddress = (params.get("java") || "").trim();
+    const legacyIp = (params.get("ip") || "").trim();
+    if (!javaAddress && legacyIp) {
+      javaAddress = `${legacyIp}:${(params.get("port") || "25565").trim()}`;
+    }
+    const bedrockAddress = (params.get("bedrock") || "").trim();
 
-    const join = document.getElementById('join');
-    const add = document.getElementById('add');
-    if (valid) {
-      join.href = `minecraft://connect/?serverUrl=${encodeURIComponent(ip)}&serverPort=${encodeURIComponent(port)}`;
-      add.href = `minecraft://?addExternalServer=${encodeURIComponent('Musafir SMP')}|${encodeURIComponent(ip)}:${encodeURIComponent(port)}`;
-    } else {
-      join.style.display = 'none';
-      add.style.display = 'none';
+    function splitAddress(address, defaultPort) {
+      const ipv6 = address.match(/^\[([^\]]+)\](?::(\d+))?$/);
+      if (ipv6) return [ipv6[1], ipv6[2] || String(defaultPort)];
+
+      const index = address.lastIndexOf(":");
+      if (index > 0 && /^\d+$/.test(address.slice(index + 1))) {
+        return [address.slice(0, index), address.slice(index + 1)];
+      }
+      return [address, String(defaultPort)];
     }
 
-    document.getElementById('copy').addEventListener('click', async () => {
-      const button = document.getElementById('copy');
-      try {
-        await navigator.clipboard.writeText(addr);
-        button.textContent = 'Copied!';
-        setTimeout(() => { button.textContent = 'Copy address'; }, 1500);
-      } catch {
-        window.prompt('Copy address', addr);
-      }
+    function render(kind, address) {
+      const box = document.getElementById(`${kind}-addr`);
+      if (!address) return false;
+      box.textContent = address;
+      box.classList.remove("missing");
+      return true;
+    }
+
+    const hasJava = render("java", javaAddress);
+    const hasBedrock = render("bedrock", bedrockAddress);
+
+    const join = document.getElementById("join");
+    const add = document.getElementById("add");
+
+    if (hasBedrock) {
+      const [host, port] = splitAddress(bedrockAddress, 19132);
+      join.href = `minecraft://connect/?serverUrl=${encodeURIComponent(host)}&serverPort=${encodeURIComponent(port)}`;
+      add.href = `minecraft://?addExternalServer=${encodeURIComponent("Musafir SMP")}|${encodeURIComponent(host)}:${encodeURIComponent(port)}`;
+    } else {
+      join.classList.add("hidden");
+      add.classList.add("hidden");
+    }
+
+    document.querySelectorAll(".copy").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const kind = button.dataset.copy;
+        const address = kind === "java" ? javaAddress : bedrockAddress;
+        if (!address) return;
+
+        const label = button.textContent;
+        try {
+          await navigator.clipboard.writeText(address);
+          button.textContent = "Copied!";
+        } catch {
+          window.prompt("Copy address", address);
+        }
+        setTimeout(() => { button.textContent = label; }, 1500);
+      });
     });
+
+    if (!hasJava && !hasBedrock) {
+      document.querySelectorAll(".copy").forEach((button) => button.classList.add("hidden"));
+    }
   </script>
 </body>
 </html>

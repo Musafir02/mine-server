@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Headless GitHub Actions entrypoint for the bedrock-server-manager core.
+"""GitHub Actions entrypoint for the Fabric crossplay server.
 
-The core (`core/`, `utils/`, GPL-3.0) is copied from
-https://github.com/colby-campbell/bedrock-server-manager. It owns the BDS
-process and the online `save hold` / `save query` / `save resume` backup flow.
-This wrapper adds:
+The server itself is a normal Java Edition Fabric server. Geyser-Fabric runs
+inside it and bridges Bedrock clients, so PC (Java) and Android (Bedrock)
+players share the same world.
 
-- a session timer (GitHub Actions job limit)
-- periodic online backups (the first one soon after startup)
-- repackaging backups as `world-latest.zip` with a `worlds/<world>` layout
-- uploads to the private `mine-bot` releases (`world-backup` tag)
-- player tracking, published to `status.json` for Discord join/leave messages
-- a `control.json` channel for graceful stop requests and operator promotion
-- an idle shutdown after IDLE_MINUTES with no players online
+This manager owns:
+
+- the Java process (stdin console, graceful stop)
+- online world backups (`save-off` / `save-all flush` / `save-on`)
+- uploads to the private `mine-bot` releases (`java-world-backup` tag)
+- player tracking and `status.json` for the Discord bot
+- a `control.json` channel for stop / op / say / backup requests
+- a session timer and an idle shutdown
 """
 
 from __future__ import annotations
@@ -23,8 +23,6 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 import zipfile
@@ -33,26 +31,35 @@ from pathlib import Path
 
 import requests
 
-# `python manager/runner.py` puts manager/ on sys.path, which is where core/
-# and utils/ live.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from core import ServerAutomation, ServerConfig, ServerRunner  # noqa: E402
-
 ROOT = Path(__file__).resolve().parent.parent
 os.chdir(ROOT)
 
+SERVER_DIR = Path(os.environ.get("SERVER_DIR", "server")).resolve()
+BACKUP_DIR = Path(os.environ.get("BACKUP_DIR", "backups")).resolve()
+LOG_DIR = Path(os.environ.get("LOG_DIR", "logs")).resolve()
+
 SESSION_MINUTES = max(1, min(330, int(os.environ.get("SESSION_MINUTES", "320"))))
-BACKUP_EVERY_MINUTES = max(5, int(os.environ.get("BACKUP_EVERY_MINUTES", "30")))
+BACKUP_EVERY_MINUTES = max(5, int(os.environ.get("BACKUP_EVERY_MINUTES", "15")))
 IDLE_MINUTES = max(5, int(os.environ.get("IDLE_MINUTES", "20")))
+
 BACKUP_REPO = os.environ.get("BACKUP_REPO", "Musafir02/mine-bot").strip()
 BACKUP_PAT = os.environ.get("BACKUP_PAT", "").strip()
+BACKUP_TAG = os.environ.get("BACKUP_TAG", "java-world-backup").strip()
 GITHUB_RUN_ID = os.environ.get("GITHUB_RUN_ID", "").strip()
-JOIN_ADDRESS = os.environ.get("JOIN_ADDRESS", "").strip()
+
+JAVA_ADDRESS = os.environ.get("JAVA_ADDRESS", "").strip()
+BEDROCK_ADDRESS = os.environ.get("BEDROCK_ADDRESS", "").strip()
+AUTH_MODE = os.environ.get("AUTH_MODE", "offline").strip() or "offline"
+MC_VERSION = os.environ.get("MC_VERSION", "26.3").strip()
+
+WORLD_DIRS = ("world", "world_nether", "world_the_end")
+EXTRA_BACKUP_PATHS = ("config/floodgate",)
 KEEP_SNAPSHOTS = 5
 CONTROL_POLL_SECONDS = 15
 STATUS_HEARTBEAT_SECONDS = 90
 MAX_EVENTS = 40
+SAVE_TIMEOUT_SECONDS = 120
+STOP_TIMEOUT_SECONDS = 180
 
 GITHUB_API = "https://api.github.com"
 GH_HEADERS = {
@@ -60,16 +67,23 @@ GH_HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
 }
-CONNECT_PATTERN = re.compile(r"Player connected:\s*([^,]+)")
-DISCONNECT_PATTERN = re.compile(r"Player disconnected:\s*([^,]+)")
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+JOIN_RE = re.compile(r"\]:\s*(\S+) joined the game\s*$")
+LEAVE_RE = re.compile(r"\]:\s*(\S+) left the game\s*$")
+LIST_RE = re.compile(r"There are (\d+) of a max of \d+ players online")
+READY_MARKER = 'For help, type "help"'
 
 shutdown = threading.Event()
+process_exited = threading.Event()
+server_ready = threading.Event()
+save_done = threading.Event()
+list_result = threading.Event()
 state_lock = threading.Lock()
+backup_lock = threading.Lock()
+process_lock = threading.Lock()
 
-RUNNER: ServerRunner | None = None
-AUTOMATION: ServerAutomation | None = None
-CONFIG: ServerConfig | None = None
-
+PROCESS: subprocess.Popen[str] | None = None
 players: list[str] = []
 events: list[dict] = []
 event_seq = 0
@@ -79,10 +93,10 @@ state = "starting"
 stop_reason: str | None = None
 desired_admins: set[str] = set()
 opped: set[str] = set()
-server_ready = threading.Event()
-backup_lock = threading.Lock()
 last_say_id = 0
 last_backup_request_id = 0
+last_player_count: int | None = None
+backup_ok = False
 
 
 def log(message: str) -> None:
@@ -94,35 +108,150 @@ def utc_now() -> str:
 
 
 # --------------------------------------------------------------------------- #
-# BDS process commands
+# Java process and console
 # --------------------------------------------------------------------------- #
+def is_running() -> bool:
+    proc = PROCESS
+    return proc is not None and proc.poll() is None
+
+
 def send(command: str) -> None:
-    try:
-        if RUNNER is None:
+    with process_lock:
+        proc = PROCESS
+        if proc is None or proc.poll() is not None or proc.stdin is None:
             return
-        with RUNNER.lock():
-            if RUNNER.is_running():
-                RUNNER.send_command(command)
-    except Exception as exc:  # noqa: BLE001
-        log(f"send_command '{command}' failed: {exc}")
+        try:
+            proc.stdin.write(command + "\n")
+            proc.stdin.flush()
+        except Exception as exc:  # noqa: BLE001
+            log(f"send '{command}' failed: {exc}")
 
 
-def sync_ops() -> None:
-    """Make online players' operator state match the desired admins list."""
-    with state_lock:
-        desired = set(desired_admins)
-        online = set(players)
-        current = set(opped)
-    for name in (online & desired) - current:
-        send(f"op {name}")
-        log(f"granted operator: {name}")
+def start_server() -> None:
+    global PROCESS
+
+    jar = SERVER_DIR / "fabric-server-launch.jar"
+    if not jar.is_file():
+        raise SystemExit(f"{jar} missing; the workflow must install Fabric first")
+
+    java = shutil.which("java") or "java"
+    memory = os.environ.get("JAVA_MEMORY", "6G").strip() or "6G"
+    command = [
+        java,
+        f"-Xms{memory}",
+        f"-Xmx{memory}",
+        "-XX:+UseG1GC",
+        "-XX:+ParallelRefProcEnabled",
+        "-XX:MaxGCPauseMillis=200",
+        "-XX:+UnlockExperimentalVMOptions",
+        "-XX:+DisableExplicitGC",
+        "-XX:+AlwaysPreTouch",
+        "-XX:G1NewSizePercent=30",
+        "-XX:G1MaxNewSizePercent=40",
+        "-XX:G1HeapRegionSize=8M",
+        "-XX:G1ReservePercent=20",
+        "-XX:G1HeapWastePercent=5",
+        "-XX:G1MixedGCCountTarget=4",
+        "-XX:InitiatingHeapOccupancyPercent=15",
+        "-XX:G1MixedGCLiveThresholdPercent=90",
+        "-XX:G1RSetUpdatingPauseTimePercent=5",
+        "-XX:SurvivorRatio=32",
+        "-XX:+PerfDisableSharedMem",
+        "-XX:MaxTenuringThreshold=1",
+        "-Dusing.aikars.flags=https://mcflags.emc.gs",
+        "-Daikars.new.flags=true",
+        "-jar",
+        "fabric-server-launch.jar",
+        "nogui",
+    ]
+
+    log("starting Java server")
+    PROCESS = subprocess.Popen(
+        command,
+        cwd=SERVER_DIR,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=os.environ.copy(),
+    )
+    threading.Thread(target=reader_loop, args=(PROCESS,), daemon=True).start()
+
+
+def reader_loop(proc: subprocess.Popen[str]) -> None:
+    assert proc.stdout is not None
+    for raw in proc.stdout:
+        line = ANSI_RE.sub("", raw.rstrip("\n"))
+        print(line, flush=True)
+        handle_line(line)
+    code = proc.wait()
+    process_exited.set()
+    if shutdown.is_set():
+        log(f"Java server stopped (exit code {code})")
+    else:
+        log(f"Java server exited unexpectedly (code {code})")
+        request_shutdown("crash")
+
+
+def handle_line(line: str) -> None:
+    global last_nonempty, last_player_count, state
+
+    if READY_MARKER in line and not server_ready.is_set():
+        server_ready.set()
         with state_lock:
-            opped.add(name)
-    for name in current - desired:
-        send(f"deop {name}")
-        log(f"revoked operator: {name}")
-        with state_lock:
-            opped.discard(name)
+            if state == "starting":
+                state = "online"
+        log("server ready")
+        sync_ops()
+        return
+
+    if "Saved the game" in line or "Saved the world" in line:
+        save_done.set()
+
+    listed = LIST_RE.search(line)
+    if listed:
+        last_player_count = int(listed.group(1))
+        list_result.set()
+
+    joined = JOIN_RE.search(line)
+    if joined:
+        name = joined.group(1).strip()
+        if name:
+            with state_lock:
+                if name not in players:
+                    players.append(name)
+                last_nonempty = time.time()
+            add_event("join", name)
+            log(f"player joined: {name}")
+            sync_ops()
+        return
+
+    left = LEAVE_RE.search(line)
+    if left:
+        name = left.group(1).strip()
+        if name:
+            with state_lock:
+                if name in players:
+                    players.remove(name)
+                opped.discard(name)
+                last_nonempty = time.time()
+            add_event("leave", name)
+            log(f"player left: {name}")
+
+
+def stop_server() -> None:
+    if not is_running():
+        return
+    log("sending stop")
+    send("stop")
+    deadline = time.time() + STOP_TIMEOUT_SECONDS
+    while time.time() < deadline:
+        if process_exited.wait(2):
+            break
+    if is_running():
+        log("server did not stop in time; killing it")
+        PROCESS.kill()  # type: ignore[union-attr]
 
 
 # --------------------------------------------------------------------------- #
@@ -145,53 +274,36 @@ def add_event(kind: str, player: str) -> None:
         del events[:-MAX_EVENTS]
 
 
-def handle_server_output(_level, _timestamp, message: str, _line: str) -> None:
-    global last_nonempty, state
-    if "Server started" in message and not server_ready.is_set():
-        server_ready.set()
+def sync_ops() -> None:
+    """Make online players' operator state match the desired admins list."""
+    with state_lock:
+        desired = set(desired_admins)
+        online = set(players)
+        current = set(opped)
+    for name in (online & desired) - current:
+        send(f"op {name}")
+        log(f"granted operator: {name}")
         with state_lock:
-            if state == "starting":
-                state = "online"
-        log("server reported ready")
-        sync_ops()
-
-    connect = CONNECT_PATTERN.search(message)
-    if connect:
-        name = connect.group(1).strip()
-        if name:
-            with state_lock:
-                if name not in players:
-                    players.append(name)
-                last_nonempty = time.time()
-            add_event("join", name)
-            log(f"player joined: {name}")
-            sync_ops()
-        return
-
-    disconnect = DISCONNECT_PATTERN.search(message)
-    if disconnect:
-        name = disconnect.group(1).strip()
-        if name:
-            with state_lock:
-                if name in players:
-                    players.remove(name)
-                opped.discard(name)
-                last_nonempty = time.time()
-            add_event("leave", name)
-            log(f"player left: {name}")
+            opped.add(name)
+    for name in current - desired:
+        send(f"deop {name}")
+        log(f"revoked operator: {name}")
+        with state_lock:
+            opped.discard(name)
 
 
 def confirm_empty() -> bool:
-    """Ask BDS for the player list; True only when it clearly reports zero."""
-    if RUNNER is None or not RUNNER.is_running() or AUTOMATION is None:
+    """Ask the server for the player list; True only when it clearly reports zero."""
+    global last_player_count
+    if not server_ready.is_set() or not is_running():
         return False
-    try:
-        with RUNNER.lock():
-            report = AUTOMATION.get_online_players()
-    except Exception as exc:  # noqa: BLE001
-        log(f"player list check failed: {exc}")
+    list_result.clear()
+    last_player_count = None
+    send("list")
+    if not list_result.wait(8):
+        log("player list check timed out")
         return False
-    return "There are 0/" in report
+    return last_player_count == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -237,7 +349,7 @@ def gh_write_json(tag: str, title: str, name: str, payload: dict) -> None:
         created = requests.post(
             f"{GITHUB_API}/repos/{BACKUP_REPO}/releases",
             headers=GH_HEADERS,
-            json={"tag_name": tag, "name": title, "body": "managed by mine-bot"},
+            json={"tag_name": tag, "name": title, "body": "managed by mine-server"},
             timeout=30,
         )
         created.raise_for_status()
@@ -263,7 +375,13 @@ def status_payload() -> dict:
     with state_lock:
         return {
             "state": state,
-            "join_address": JOIN_ADDRESS,
+            "edition": "java+bedrock",
+            "version": MC_VERSION,
+            "auth_mode": AUTH_MODE,
+            "java_address": JAVA_ADDRESS,
+            "bedrock_address": BEDROCK_ADDRESS,
+            # Kept for older bot builds; the Java address is the default.
+            "join_address": JAVA_ADDRESS,
             "run_id": GITHUB_RUN_ID,
             "started_at": started_at,
             "updated_at": utc_now(),
@@ -278,6 +396,12 @@ def status_payload() -> dict:
 
 def publish_status() -> None:
     payload = status_payload()
+    try:
+        (ROOT / "status.json").write_text(
+            json.dumps(payload, indent=2), encoding="utf-8"
+        )
+    except OSError as exc:
+        log(f"local status write failed: {exc}")
     try:
         gh_write_json("status", "Server status", "status.json", payload)
     except Exception as exc:  # noqa: BLE001
@@ -299,52 +423,64 @@ def gh(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
     )
 
 
-def ensure_release(tag: str, title: str) -> None:
-    result = gh(["release", "view", tag, "--repo", BACKUP_REPO], check=False)
+def ensure_release() -> None:
+    result = gh(["release", "view", BACKUP_TAG, "--repo", BACKUP_REPO], check=False)
     if result.returncode != 0:
         gh(
             [
                 "release",
                 "create",
-                tag,
+                BACKUP_TAG,
                 "--repo",
                 BACKUP_REPO,
                 "--title",
-                title,
+                "Java world backups",
                 "--notes",
-                "Automatic Bedrock world backups",
+                "Automatic backups from the Fabric crossplay server",
             ]
         )
 
 
-def repackage_backup(backup_zip: Path, world_name: str, out_zip: Path) -> None:
-    """Turn a manager backup zip into `worlds/<world_name>/...`."""
-    with tempfile.TemporaryDirectory() as tmp:
-        with zipfile.ZipFile(backup_zip) as archive:
-            archive.extractall(tmp)
+def flush_world() -> bool:
+    if not server_ready.is_set() or not is_running():
+        return False
+    save_done.clear()
+    send("save-off")
+    send("save-all flush")
+    saved = save_done.wait(SAVE_TIMEOUT_SECONDS)
+    send("save-on")
+    if not saved:
+        log(f"save-all did not confirm within {SAVE_TIMEOUT_SECONDS}s")
+    return saved
 
-        top_level_dirs = [path for path in Path(tmp).iterdir() if path.is_dir()]
-        candidates = [path for path in Path(tmp).rglob(world_name) if path.is_dir()]
 
-        if len(top_level_dirs) == 1:
-            world_dir = top_level_dirs[0]
-        elif candidates:
-            world_dir = candidates[0]
-        else:
-            raise RuntimeError(f"world directory not found in {backup_zip.name}")
+def zip_worlds(destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(
+        destination, "w", zipfile.ZIP_DEFLATED, compresslevel=6
+    ) as archive:
+        for name in (*WORLD_DIRS, *EXTRA_BACKUP_PATHS):
+            root = SERVER_DIR / name
+            if not root.exists():
+                continue
+            for path in root.rglob("*"):
+                if not path.is_file() or path.name == "session.lock":
+                    continue
+                archive.write(path, path.relative_to(SERVER_DIR))
 
-        with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as archive:
-            for path in world_dir.rglob("*"):
-                if path.is_file():
-                    archive.write(
-                        path,
-                        Path("worlds") / world_name / path.relative_to(world_dir),
-                    )
+
+def verify_zip(path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return archive.testzip() is None
+    except Exception as exc:  # noqa: BLE001
+        log(f"zip integrity check failed for {path.name}: {exc}")
+        return False
 
 
 def prune_snapshots() -> None:
     result = gh(
-        ["release", "view", "world-backup", "--repo", BACKUP_REPO, "--json", "assets"],
+        ["release", "view", BACKUP_TAG, "--repo", BACKUP_REPO, "--json", "assets"],
         check=False,
     )
     if result.returncode != 0:
@@ -361,7 +497,7 @@ def prune_snapshots() -> None:
             [
                 "release",
                 "delete-asset",
-                "world-backup",
+                BACKUP_TAG,
                 old,
                 "--yes",
                 "--repo",
@@ -372,94 +508,100 @@ def prune_snapshots() -> None:
         log(f"pruned old snapshot {old}")
 
 
-def verify_zip(path: Path) -> bool:
-    """Check a zip's CRCs before uploading it as a backup."""
-    try:
-        with zipfile.ZipFile(path) as archive:
-            return archive.testzip() is None
-    except Exception as exc:  # noqa: BLE001
-        log(f"zip integrity check failed for {path.name}: {exc}")
-        return False
+def prune_local_backups(keep: Path) -> None:
+    for path in BACKUP_DIR.glob("world-*.zip"):
+        if path != keep and path.name != "world-latest.zip":
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
 
-def upload_latest_backup(config: ServerConfig) -> None:
+def upload_backup(latest: Path, snapshot: Path) -> bool:
     if not BACKUP_PAT:
-        log("BACKUP_PAT missing; skipping release upload")
-        return
-
-    backup_root = Path(config.backup_folder)
-    backups = sorted(
-        backup_root.glob("*.zip"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not backups:
-        log("no backup zip found; skipping upload")
-        return
-
-    latest = backups[0]
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-
-    with tempfile.TemporaryDirectory() as tmp:
-        latest_zip = Path(tmp) / "world-latest.zip"
-        snapshot_zip = Path(tmp) / f"world-{stamp}.zip"
-        repackage_backup(latest, config.world_name, latest_zip)
-        if not verify_zip(latest_zip):
-            log(f"skipping upload: {latest_zip.name} failed the integrity check")
-            return
-        shutil.copy2(latest_zip, snapshot_zip)
-
-        ensure_release("world-backup", "World backups")
+        log("BACKUP_PAT missing; keeping the backup locally")
+        return False
+    try:
+        ensure_release()
         gh(
             [
                 "release",
                 "upload",
-                "world-backup",
-                str(latest_zip),
+                BACKUP_TAG,
+                str(latest),
                 "--clobber",
                 "--repo",
                 BACKUP_REPO,
             ]
         )
-        gh(["release", "upload", "world-backup", str(snapshot_zip), "--repo", BACKUP_REPO])
-        log(f"uploaded world-latest.zip and {snapshot_zip.name} from {latest.name}")
+        gh(
+            [
+                "release",
+                "upload",
+                BACKUP_TAG,
+                str(snapshot),
+                "--repo",
+                BACKUP_REPO,
+            ]
+        )
+    except subprocess.CalledProcessError as exc:
+        log(f"backup upload failed: {exc.stderr.strip()[:500]}")
+        return False
 
     prune_snapshots()
+    log(f"uploaded world-latest.zip and {snapshot.name}")
+    return True
 
 
-def backup_once(automation: ServerAutomation, config: ServerConfig) -> None:
+def backup_once(reason: str = "scheduled") -> bool:
+    global backup_ok
+
     with backup_lock:
+        if not server_ready.is_set() or not is_running():
+            return False
+
+        log(f"backup started ({reason})")
+        flushed = flush_world()
+        latest = BACKUP_DIR / "world-latest.zip"
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        snapshot = BACKUP_DIR / f"world-{stamp}.zip"
+
         try:
-            message = automation.smart_backup()
+            zip_worlds(snapshot)
         except Exception as exc:  # noqa: BLE001
-            log(f"backup failed: {exc}")
-            return
+            log(f"backup zip failed: {exc}")
+            snapshot.unlink(missing_ok=True)
+            return False
 
-        log(message)
-        if not message.startswith("Backup completed"):
-            return
+        if not verify_zip(snapshot):
+            log("backup failed the integrity check; not uploading")
+            snapshot.unlink(missing_ok=True)
+            return False
 
-        try:
-            upload_latest_backup(config)
-        except Exception as exc:  # noqa: BLE001
-            log(f"backup upload failed: {exc}")
+        shutil.copy2(snapshot, latest)
+        uploaded = upload_backup(latest, snapshot)
+        if uploaded:
+            backup_ok = True
+            (ROOT / ".backup-ok").write_text(utc_now(), encoding="utf-8")
+            prune_local_backups(keep=latest)
+        else:
+            log(f"backup kept locally at {snapshot}")
+        log(f"backup finished ({'saved' if flushed else 'unclean save'})")
+        return uploaded
 
 
-# --------------------------------------------------------------------------- #
-# Background workers
-# --------------------------------------------------------------------------- #
-def backup_worker(automation: ServerAutomation, config: ServerConfig) -> None:
-    # First backup soon after startup so even a short session leaves a
-    # restorable release backup, then every BACKUP_EVERY_MINUTES.
-    if shutdown.wait(150):
+def backup_worker() -> None:
+    if shutdown.wait(120):
         return
-    backup_once(automation, config)
+    backup_once("startup")
     while not shutdown.wait(BACKUP_EVERY_MINUTES * 60):
-        backup_once(automation, config)
+        backup_once("scheduled")
 
 
+# --------------------------------------------------------------------------- #
+# Discord control channel
+# --------------------------------------------------------------------------- #
 def control_worker() -> None:
-    """Poll control.json for stop requests, operator changes, say and backup."""
     global desired_admins, last_say_id, last_backup_request_id
     while not shutdown.is_set():
         try:
@@ -481,7 +623,11 @@ def control_worker() -> None:
             request_shutdown("stop")
             return
 
-        admins = {str(name).strip() for name in (control.get("admins") or []) if str(name).strip()}
+        admins = {
+            str(name).strip()
+            for name in (control.get("admins") or [])
+            if str(name).strip()
+        }
         with state_lock:
             desired_admins = admins
         sync_ops()
@@ -513,18 +659,14 @@ def control_worker() -> None:
             and backup_id > last_backup_request_id
         ):
             last_backup_request_id = backup_id
-            if AUTOMATION is not None and CONFIG is not None:
-                log("manual backup requested")
-                threading.Thread(
-                    target=backup_once, args=(AUTOMATION, CONFIG), daemon=True
-                ).start()
+            log("manual backup requested")
+            threading.Thread(target=backup_once, args=("manual",), daemon=True).start()
 
         if shutdown.wait(CONTROL_POLL_SECONDS):
             return
 
 
 def idle_worker() -> None:
-    """Stop gracefully once nobody has been online for IDLE_MINUTES."""
     global last_nonempty
     while not shutdown.is_set():
         if shutdown.wait(60):
@@ -541,7 +683,8 @@ def idle_worker() -> None:
                 last_nonempty = time.time()
             continue
         log(f"no players for {idle_for / 60:.1f} min; stopping (idle)")
-        send("say Server shutting down (idle). Backing up first.")
+        if server_ready.is_set():
+            send("say Server shutting down (idle). Backing up first.")
         request_shutdown("idle")
         return
 
@@ -577,35 +720,41 @@ def on_signal(signum, _frame) -> None:
 # Main
 # --------------------------------------------------------------------------- #
 def main() -> int:
-    global RUNNER, AUTOMATION, CONFIG, started_at, state, last_nonempty
+    global last_nonempty, started_at, state
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 
-    config = ServerConfig()
-    runner = ServerRunner(config)
-    automation = ServerAutomation(config, runner)
-    RUNNER = runner
-    AUTOMATION = automation
-    CONFIG = config
-
-    runner.stdout_broadcaster.subscribe(lambda _l, _t, _m, line: print(line, flush=True))
-    runner.stdout_broadcaster.subscribe(handle_server_output)
-    automation.automation_output_broadcaster.subscribe(
-        lambda _l, _t, _m, line: print(line, flush=True)
-    )
-
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
     started_at = utc_now()
     last_nonempty = time.time()
-    runner.start()
+
+    if not (SERVER_DIR / "eula.txt").is_file():
+        (SERVER_DIR / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+
+    start_server()
     log(
-        f"server started; session={SESSION_MINUTES} min, "
-        f"backup every {BACKUP_EVERY_MINUTES} min, idle stop after {IDLE_MINUTES} min, "
-        f"backup repo={BACKUP_REPO}"
+        f"session={SESSION_MINUTES} min, backup every {BACKUP_EVERY_MINUTES} min, "
+        f"idle stop after {IDLE_MINUTES} min, auth={AUTH_MODE}, "
+        f"java={JAVA_ADDRESS or '?'}, bedrock={BEDROCK_ADDRESS or '?'}"
     )
 
+    publish_status()
+
+    # Wait for the server to finish starting, or fail early.
+    while not server_ready.is_set():
+        if process_exited.wait(1):
+            with state_lock:
+                state = "crashed"
+            publish_status()
+            log("server exited before it was ready")
+            return 1
+        if shutdown.is_set():
+            break
+
     threads = [
-        threading.Thread(target=backup_worker, args=(automation, config), daemon=True),
+        threading.Thread(target=backup_worker, daemon=True),
         threading.Thread(target=control_worker, daemon=True),
         threading.Thread(target=idle_worker, daemon=True),
         threading.Thread(target=status_worker, daemon=True),
@@ -613,32 +762,34 @@ def main() -> int:
     for thread in threads:
         thread.start()
 
-    publish_status()
-
     shutdown.wait(SESSION_MINUTES * 60)
 
     with state_lock:
         state = "stopping"
+    if not shutdown.is_set():
+        request_shutdown("session")
     publish_status()
 
-    try:
-        if runner.is_running():
-            log("final online backup before shutdown")
-            backup_once(automation, config)
-    finally:
+    if server_ready.is_set() and is_running():
+        log("final online backup before shutdown")
+        backup_once("shutdown")
+
+    stop_server()
+
+    # If the online backup failed, try one last offline zip before exiting.
+    if server_ready.is_set() and not backup_ok:
+        log("attempting an offline backup")
+        latest = BACKUP_DIR / "world-latest.zip"
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        snapshot = BACKUP_DIR / f"world-{stamp}.zip"
         try:
-            if runner.is_running():
-                runner.stop()
-        finally:
-            try:
-                if not runner.is_running():
-                    message = automation.smart_backup()
-                    log(message)
-                    if message.startswith("Backup completed"):
-                        upload_latest_backup(config)
-            except Exception as exc:  # noqa: BLE001
-                log(f"final offline backup failed: {exc}")
-            automation.logger.stop()
+            zip_worlds(snapshot)
+            if verify_zip(snapshot):
+                shutil.copy2(snapshot, latest)
+                if upload_backup(latest, snapshot):
+                    (ROOT / ".backup-ok").write_text(utc_now(), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            log(f"offline backup failed: {exc}")
 
     with state_lock:
         state = "offline"

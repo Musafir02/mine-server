@@ -1,9 +1,13 @@
-name: Bedrock Server
+name: Minecraft Server (Java + Bedrock)
 
-# Runs Bedrock Dedicated Server directly (no proxy) behind a playit
-# "Minecraft Bedrock Dedicated Server" (nethernet-with-signaling) tunnel.
-# BDS serves its own NetherNet signalling through the tunnel, which is what
-# cracked/offline clients expect, and removes the proxy hop.
+# One Fabric Java server, shared by PC (Java Edition) and Android (Bedrock).
+# Geyser-Fabric bridges Bedrock clients inside the same JVM, and Floodgate lets
+# Bedrock players join an online-mode server without a Java account.
+#
+# Networking on GitHub Actions: the runner has no inbound ports, so the playit
+# agent publishes two tunnels:
+#   - Java TCP 25565
+#   - Bedrock UDP 19132
 on:
   workflow_dispatch:
     inputs:
@@ -12,185 +16,203 @@ on:
         required: false
         default: "320"
       restore_backup:
-        description: "World backup asset (world-latest.zip or world-YYYYMMDD-HHMMSS.zip)"
+        description: "World backup asset (world-latest.zip, a snapshot, or none)"
         required: false
         default: "world-latest.zip"
+      auth_mode:
+        description: "offline = no Microsoft accounts (cracked clients); online = Microsoft accounts + Floodgate"
+        required: false
+        type: choice
+        options:
+          - offline
+          - online
+        default: offline
 
 permissions:
   contents: read
 
 concurrency:
-  group: bedrock-server
+  group: minecraft-server
   cancel-in-progress: false
 
 env:
-  BDS_VERSION: "1.26.66.1"
-  # Official source: https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-1.26.66.1.zip
-  # Mirrored as a GitHub Release asset because minecraft.net downloads are unreliable from runners.
-  BDS_URL: "https://github.com/Musafir02/mine-server/releases/download/bds-1.26.66.1/bedrock-server-1.26.66.1.zip"
-  # World backups and live status live in the private bot repository.
+  MC_VERSION: "26.3"
+  FABRIC_LOADER: "0.20.1"
+  FABRIC_INSTALLER: "1.1.2"
+  SERVER_DIR: "server"
+
+  # Backups and status live in the private bot repository, not in this public repo.
   BACKUP_REPO: "Musafir02/mine-bot"
+  BACKUP_TAG: "java-world-backup"
+
   PLAYIT_IMAGE: "ghcr.io/playit-cloud/playit-agent:latest"
 
+  # Pinned Modrinth files for Minecraft 26.3 / Fabric.
+  FABRIC_API_URL: "https://cdn.modrinth.com/data/P7dR8mSH/versions/nhe4QKNC/fabric-api-0.169.0%2B26.3.jar"
+  GEYSER_URL: "https://cdn.modrinth.com/data/wKkoqHrH/versions/fooIfQ60/Geyser-Fabric-2.12.2-b1333.jar"
+  FLOODGATE_URL: "https://cdn.modrinth.com/data/bWrNNfkb/versions/m9eO07Zi/Floodgate-Fabric-2.2.7-b69.jar"
+  LITHIUM_URL: "https://cdn.modrinth.com/data/gvQqBUqZ/versions/W9og9eYF/lithium-fabric-0.26.6%2Bmc26.3.jar"
+  KRYPTON_URL: "https://cdn.modrinth.com/data/fQEb0iXm/versions/UugdIYJw/krypton-0.3.2.jar"
+  FERRITECORE_URL: "https://cdn.modrinth.com/data/uXXizFIs/versions/d5ddUdiB/ferritecore-9.0.0-fabric.jar"
+
+  # Geyser reads these as config overrides; no config.yml has to be committed.
+  # "both" keeps RakNet (works through a plain UDP tunnel) and NetherNet enabled.
+  GEYSER_BEDROCK_PORT: "19132"
+  GEYSER_BEDROCK_TRANSPORT: "both"
+  GEYSER_BEDROCK_WEBRTC_PORT: "19133"
+  GEYSER_BEDROCK_SIGNALING_STUN_DISCOVERY: "false"
+  GEYSER_MOTD_PRIMARY_MOTD: "Musafir SMP"
+  GEYSER_MOTD_SECONDARY_MOTD: "Java + Bedrock crossplay"
+  GEYSER_MOTD_PASSTHROUGH_MOTD: "true"
+  GEYSER_GAMEPLAY_SERVER_NAME: "Musafir SMP"
+  GEYSER_GAMEPLAY_SHOW_COORDINATES: "true"
+
 jobs:
-  bedrock:
+  server:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
-      - name: Restore BDS package
-        id: bds-cache
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Restore Fabric toolchain
+        id: toolchain-cache
         uses: actions/cache/restore@v4
         with:
-          path: bds.zip
-          key: bds-${{ env.BDS_VERSION }}
+          path: |
+            server/fabric-server-launch.jar
+            server/fabric-server-launcher.properties
+            server/server.jar
+            server/libraries
+          key: fabric-${{ env.MC_VERSION }}-${{ env.FABRIC_LOADER }}-${{ env.FABRIC_INSTALLER }}
 
-      - name: Download BDS ${{ env.BDS_VERSION }}
-        if: steps.bds-cache.outputs.cache-hit != 'true'
+      - name: Install Fabric server
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
         run: |
-          curl -fL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors "$BDS_URL" -o bds.zip
-          unzip -tq bds.zip >/dev/null
+          set -euo pipefail
+          rm -rf "$SERVER_DIR"
+          mkdir -p "$SERVER_DIR"
+          curl -fL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors \
+            "https://maven.fabricmc.net/net/fabricmc/fabric-installer/${FABRIC_INSTALLER}/fabric-installer-${FABRIC_INSTALLER}.jar" \
+            -o /tmp/fabric-installer.jar
+          java -jar /tmp/fabric-installer.jar server \
+            -dir "$SERVER_DIR" \
+            -mcversion "$MC_VERSION" \
+            -loader "$FABRIC_LOADER" \
+            -downloadMinecraft
+          test -f "$SERVER_DIR/fabric-server-launch.jar"
+          test -f "$SERVER_DIR/server.jar"
+          test -f "$SERVER_DIR/fabric-server-launcher.properties" || \
+            echo "serverJar=server.jar" > "$SERVER_DIR/fabric-server-launcher.properties"
+          mkdir -p "$SERVER_DIR/libraries"
 
-      - name: Save BDS package
-        if: steps.bds-cache.outputs.cache-hit != 'true'
+      - name: Save Fabric toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: bds.zip
-          key: bds-${{ env.BDS_VERSION }}
+          path: |
+            server/fabric-server-launch.jar
+            server/fabric-server-launcher.properties
+            server/server.jar
+            server/libraries
+          key: fabric-${{ env.MC_VERSION }}-${{ env.FABRIC_LOADER }}-${{ env.FABRIC_INSTALLER }}
 
-      - name: Extract BDS
+      - name: Install mods
         run: |
-          mkdir -p server
-          unzip -q bds.zip -d server
-          chmod +x server/bedrock_server
+          set -euo pipefail
+          mkdir -p "$SERVER_DIR/mods"
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$FABRIC_API_URL" \
+            -o "$SERVER_DIR/mods/fabric-api.jar"
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$GEYSER_URL" \
+            -o "$SERVER_DIR/mods/Geyser-Fabric.jar"
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$FLOODGATE_URL" \
+            -o "$SERVER_DIR/mods/Floodgate-Fabric.jar"
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$LITHIUM_URL" \
+            -o "$SERVER_DIR/mods/lithium.jar"
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$KRYPTON_URL" \
+            -o "$SERVER_DIR/mods/krypton.jar"
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$FERRITECORE_URL" \
+            -o "$SERVER_DIR/mods/ferritecore.jar"
+          ls -lh "$SERVER_DIR/mods"
 
-      - name: Check libraries
+      - name: Configure server
+        env:
+          AUTH_MODE: ${{ inputs.auth_mode }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libcurl4 >/dev/null 2>&1 || sudo apt-get install -y -qq libcurl4t64 >/dev/null 2>&1 || true
-          if ldd server/bedrock_server | grep -q "not found"; then
-            echo "::error::Bedrock server has missing libraries"
-            ldd server/bedrock_server | grep "not found"
-            exit 1
+          set -euo pipefail
+          cp config/server.properties "$SERVER_DIR/server.properties"
+          echo "eula=true" > "$SERVER_DIR/eula.txt"
+          if [ "$AUTH_MODE" = "online" ]; then
+            sed -i 's/^online-mode=.*/online-mode=true/' "$SERVER_DIR/server.properties"
+            echo "GEYSER_JAVA_AUTH_TYPE=floodgate" >> "$GITHUB_ENV"
+          else
+            sed -i 's/^online-mode=.*/online-mode=false/' "$SERVER_DIR/server.properties"
+            echo "GEYSER_JAVA_AUTH_TYPE=offline" >> "$GITHUB_ENV"
           fi
-
-      - name: Apply config
-        run: |
-          cp config/server.properties server/server.properties
-          cp config/allowlist.json server/allowlist.json
-          cp config/permissions.json server/permissions.json
+          echo "AUTH_MODE=$AUTH_MODE" >> "$GITHUB_ENV"
+          grep -E '^(online-mode|server-port|max-players|view-distance)=' \
+            "$SERVER_DIR/server.properties"
 
       - name: Check backup credentials
         env:
           BACKUP_PAT: ${{ secrets.BACKUP_PAT }}
         run: |
           if [ -z "$BACKUP_PAT" ]; then
-            echo "::error::BACKUP_PAT secret missing. Create a fine-grained PAT with Contents read/write on $BACKUP_REPO."
+            echo "::error::BACKUP_PAT missing. Create a fine-grained PAT with Contents read/write on $BACKUP_REPO."
             exit 1
           fi
 
       - name: Restore world
-        id: world-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: server/worlds
-          key: world-${{ github.run_id }}
-          restore-keys: |
-            world-
-
-      - name: Restore world from release backup
-        if: steps.world-cache.outputs.cache-matched-key == '' || inputs.restore_backup != 'world-latest.zip'
         env:
           GH_TOKEN: ${{ secrets.BACKUP_PAT }}
-          RESTORE_BACKUP: ${{ inputs.restore_backup || 'world-latest.zip' }}
+          RESTORE_BACKUP: ${{ inputs.restore_backup }}
         run: |
           set -euo pipefail
-          mkdir -p server/worlds
-          if gh release download world-backup --repo "$BACKUP_REPO" -p "$RESTORE_BACKUP" -D /tmp 2>/dev/null; then
-            rm -rf server/worlds
-            unzip -q "/tmp/$RESTORE_BACKUP" -d server
-            echo "Restored $RESTORE_BACKUP from $BACKUP_REPO."
+          if [ "${RESTORE_BACKUP:-world-latest.zip}" = "none" ]; then
+            echo "Fresh world requested; skipping restore."
+            exit 0
+          fi
+
+          mkdir -p /tmp/world-restore
+          if gh release download "$BACKUP_TAG" --repo "$BACKUP_REPO" \
+              -p "$RESTORE_BACKUP" -D /tmp/world-restore 2>/tmp/gh-restore.err; then
+            rm -rf "$SERVER_DIR/world" "$SERVER_DIR/world_nether" \
+              "$SERVER_DIR/world_the_end" "$SERVER_DIR/config/floodgate"
+            unzip -q "/tmp/world-restore/$RESTORE_BACKUP" -d "$SERVER_DIR"
+            echo "Restored $RESTORE_BACKUP from $BACKUP_TAG."
+          elif [ "$RESTORE_BACKUP" = "world-latest.zip" ]; then
+            echo "No backup yet; starting a fresh world."
           else
-            echo "Backup $RESTORE_BACKUP not found; keeping cache/fresh world."
-          fi
-
-      - name: Configure playit NetherNet tunnel
-        env:
-          PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
-        run: |
-          set -euo pipefail
-          if [ -z "${PLAYIT_SECRET:-}" ]; then
-            echo "::error::PLAYIT_SECRET repo secret missing. Copy an agent secret from the playit dashboard."
+            cat /tmp/gh-restore.err || true
+            echo "::error::Backup $RESTORE_BACKUP was not found in $BACKUP_TAG."
             exit 1
           fi
-
-          curl -sS --fail-with-body \
-            -X POST \
-            -H "Authorization: Agent-Key ${PLAYIT_SECRET}" \
-            -H "Accept: application/json" \
-            -H "Content-Type: application/json" \
-            -d '{}' \
-            "https://api.playit.gg/v1/tunnels/list" \
-            -o tunnels.json
-
-          if ! jq -e '.status == "success"' tunnels.json >/dev/null; then
-            echo "::error::playit API returned an error."
-            jq '.' tunnels.json
-            exit 1
-          fi
-
-          echo "Tunnels on this agent:"
-          jq -r '.data.tunnels[] | "  - [\(.tunnel_type // "?")] \(.name // "(unnamed)")"' tunnels.json || true
-
-          # BDS direct needs the "Minecraft Bedrock Dedicated Server" type
-          # (nethernet-with-signaling), which carries TCP signalling and UDP media.
-          tunnel_id="$(jq -r '.data.tunnels[] | select(.tunnel_type == "nethernet-with-signaling") | .id' tunnels.json | head -n1)"
-          if [ -z "$tunnel_id" ]; then
-            echo "::error::No 'nethernet-with-signaling' tunnel found. In playit.gg create a tunnel of type 'Minecraft Bedrock Dedicated Server' with local port 19132 on this agent."
-            jq '.' tunnels.json || true
-            exit 1
-          fi
-
-          local_port="$(jq -r --arg id "$tunnel_id" '.data.tunnels[] | select(.id == $id) | .origin.details.config_data.fields[] | select(.name == "local_port") | .value' tunnels.json | head -n1)"
-          join_host="$(jq -r --arg id "$tunnel_id" '.data.tunnels[] | select(.id == $id) | .connect_addresses[] | select(.type == "auto") | .value.address' tunnels.json | head -n1)"
-
-          if ! [[ "$local_port" =~ ^[0-9]+$ ]]; then
-            echo "::error::playit tunnel has no local port."
-            jq '.' tunnels.json
-            exit 1
-          fi
-
-          join_hostname="${join_host%%:*}"
-          join_address="${join_hostname}:19132"
-
-          # BDS must listen exactly where the tunnel points.
-          sed -i "s/^server-port=.*/server-port=${local_port}/" server/server.properties
-          sed -i "s/^server-udp-ports=.*/server-udp-ports=${local_port}/" server/server.properties
-
-          {
-            echo "TUNNEL_LOCAL_PORT=${local_port}"
-            echo "JOIN_ADDRESS=${join_address}"
-          } >> "$GITHUB_ENV"
-
-          rm -f tunnels.json
-
-          echo "Tunnel local port (BDS): ${local_port}"
-          echo "Join address: ${join_address}"
-          echo "::notice title=Player join address::${join_address}"
 
       - name: Start playit agent
         env:
           PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
         run: |
+          set -euo pipefail
           if [ -z "$PLAYIT_SECRET" ]; then
-            echo "::error::PLAYIT_SECRET repo secret missing."
+            echo "::error::PLAYIT_SECRET missing. Copy an agent secret from the playit dashboard."
             exit 1
           fi
           docker run -d --name playit --restart unless-stopped --network host \
             -e SECRET_KEY="$PLAYIT_SECRET" "$PLAYIT_IMAGE"
-          sleep 10
+          sleep 15
           docker logs playit 2>&1 | tail -n 30 || true
+
+      - name: Resolve playit tunnels
+        env:
+          PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
+          PLAYIT_JAVA_TUNNEL: ${{ vars.PLAYIT_JAVA_TUNNEL }}
+          PLAYIT_BEDROCK_TUNNEL: ${{ vars.PLAYIT_BEDROCK_TUNNEL }}
+        run: python3 scripts/resolve_tunnels.py
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -198,42 +220,46 @@ jobs:
           python-version: "3.12"
 
       - name: Install manager dependencies
-        run: |
-          pip install -r manager/requirements.txt
+        run: pip install -r manager/requirements.txt
 
-      - name: Run server manager (BDS)
+      - name: Run server manager
         env:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
           BACKUP_PAT: ${{ secrets.BACKUP_PAT }}
-          BACKUP_EVERY_MINUTES: "10"
+          BACKUP_EVERY_MINUTES: "15"
           IDLE_MINUTES: "20"
+          JAVA_MEMORY: "6G"
         run: |
           set -uo pipefail
           mkdir -p logs
-
-          SESSION_MINUTES="${SESSION_MINUTES}" BACKUP_PAT="$BACKUP_PAT" \
-            BACKUP_EVERY_MINUTES="${BACKUP_EVERY_MINUTES}" IDLE_MINUTES="${IDLE_MINUTES}" \
-            python manager/runner.py > logs/manager.log 2>&1 &
+          rm -f .server-ready .backup-ok
+          python manager/runner.py > logs/manager.log 2>&1 &
           MANAGER_PID=$!
 
-          bds_up=0
-          for _ in $(seq 1 150); do
-            if grep -q "Server started" logs/manager.log 2>/dev/null; then bds_up=1; break; fi
+          ready=0
+          for _ in $(seq 1 300); do
+            if grep -q "\[manager\] server ready" logs/manager.log 2>/dev/null; then
+              ready=1
+              break
+            fi
             if ! kill -0 "$MANAGER_PID" 2>/dev/null; then
-              echo "::error::Manager (BDS) exited during startup."
-              tail -n 100 logs/manager.log || true
+              echo "::error::Manager exited during startup."
+              tail -n 150 logs/manager.log || true
               exit 1
             fi
             sleep 1
           done
-          if (( bds_up != 1 )); then
-            echo "::error::BDS did not report Server started in time."
-            tail -n 100 logs/manager.log || true
+
+          if [ "$ready" != "1" ]; then
+            echo "::error::Server did not become ready within 5 minutes."
+            tail -n 150 logs/manager.log || true
+            kill "$MANAGER_PID" 2>/dev/null || true
             exit 1
           fi
-          echo "BDS is up on 127.0.0.1:${TUNNEL_LOCAL_PORT}"
 
-          # Mark that the world was actually online; the shutdown backup only runs then.
+          echo "Server is up."
+          echo "Java join address: ${JAVA_ADDRESS:-?}"
+          echo "Bedrock join address: ${BEDROCK_ADDRESS:-?}"
           touch .server-ready
 
           wait "$MANAGER_PID"
@@ -247,45 +273,39 @@ jobs:
           docker stop playit >/dev/null 2>&1 || true
           docker logs playit 2>&1 | tail -n 50 || true
 
-      - name: Backup world on shutdown
+      - name: Fallback backup
         if: always()
         env:
           GH_TOKEN: ${{ secrets.BACKUP_PAT }}
         run: |
           set -uo pipefail
+          if [ ! -f .server-ready ] || [ -f .backup-ok ]; then
+            echo "A clean backup already exists (or the server never started)."
+            exit 0
+          fi
+          if [ ! -d "$SERVER_DIR/world" ]; then
+            echo "No world directory; skipping fallback backup."
+            exit 0
+          fi
           if [ -z "${GH_TOKEN:-}" ]; then
-            echo "BACKUP_PAT missing; skipping shutdown backup."
+            echo "BACKUP_PAT missing; skipping fallback backup."
             exit 0
           fi
-          if [ ! -d server/worlds ]; then
-            echo "No world directory; skipping shutdown backup."
-            exit 0
-          fi
-          if [ ! -f .server-ready ]; then
-            echo "Server never became ready; not overwriting the existing backup."
-            exit 0
-          fi
-          out="$(mktemp -d)"
-          (cd server && zip -qr "$out/world-latest.zip" worlds)
-          if ! unzip -t "$out/world-latest.zip" >/dev/null 2>&1; then
-            echo "::error::Shutdown backup zip failed the integrity check; not uploading."
-            exit 1
-          fi
-          stamp="$(date -u +%Y%m%d-%H%M%S)"
-          cp "$out/world-latest.zip" "$out/world-$stamp.zip"
-          gh release view world-backup --repo "$BACKUP_REPO" >/dev/null 2>&1 || \
-            gh release create world-backup --repo "$BACKUP_REPO" \
-              --title "World backups" --notes "Automatic Bedrock world backups" || true
-          gh release upload world-backup "$out/world-latest.zip" --clobber --repo "$BACKUP_REPO"
-          gh release upload world-backup "$out/world-$stamp.zip" --repo "$BACKUP_REPO"
-          echo "Uploaded shutdown backup world-latest.zip and world-$stamp.zip"
 
-      - name: Save world cache
-        if: always() && hashFiles('server/worlds/**') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: server/worlds
-          key: world-${{ github.run_id }}
+          stamp="$(date -u +%Y%m%d-%H%M%S)"
+          out="$PWD/backups/world-crash-$stamp.zip"
+          mkdir -p backups
+          (cd "$SERVER_DIR" && zip -qr "$out" world world_nether world_the_end config/floodgate 2>/dev/null || true)
+          if [ ! -f "$out" ] || ! unzip -tq "$out" >/dev/null 2>&1; then
+            echo "::warning::Fallback backup could not be created."
+            exit 0
+          fi
+
+          gh release view "$BACKUP_TAG" --repo "$BACKUP_REPO" >/dev/null 2>&1 || \
+            gh release create "$BACKUP_TAG" --repo "$BACKUP_REPO" \
+              --title "Java world backups" --notes "Automatic backups" || true
+          gh release upload "$BACKUP_TAG" "$out" --repo "$BACKUP_REPO"
+          echo "Uploaded fallback backup $out."
 
       - name: Upload logs
         if: always()
@@ -294,7 +314,7 @@ jobs:
           name: console-${{ github.run_id }}
           path: |
             logs/
-            server/logs/console.log
+            server/logs/latest.log
             status.json
           retention-days: 7
           if-no-files-found: ignore
