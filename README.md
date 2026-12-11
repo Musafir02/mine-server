@@ -53,7 +53,10 @@ projects/mine/
 3. Bedrock ke liye plain **Minecraft Bedrock** type lo, **"Minecraft Bedrock
    Dedicated Server" (NetherNet)** nahi. Geyser tunnel ke through RakNet use
    karta hai.
-4. Tunnels create hone ke baad keep-alive workflow band ho sakta hai; server
+4. Purana **nethernet tunnel** (jo pehle BDS ke liye tha) dashboard se delete
+   kar do. Woh `19132` use karta hai aur naye resolver se ignore hota hai, par
+   agent pe pada rehne se confusion aur port conflict hota hai.
+5. Tunnels create hone ke baad keep-alive workflow band ho sakta hai; server
    workflow wahi agent khud start karta hai.
 
 Optional: tunnel names default se alag hain to repo **Variables** me
@@ -197,7 +200,8 @@ docs/join.html                      # join page (PC + phone)
 
 **Phone "Unable to connect"**
 1. Bedrock address/port sahi hai? (Java address phone me mat daalo.)
-2. playit Bedrock tunnel UDP 19132 pe hai?
+2. playit Bedrock tunnel plain **UDP 19132** pe hai? Purana nethernet tunnel
+   delete karo — resolver use ignore karta hai.
 3. `server/logs/latest.log` me Geyser line dekho — `Started Geyser on 0.0.0.0:19132`.
 4. Bedrock version Geyser ke supported range me hai?
 

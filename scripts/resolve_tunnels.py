@@ -125,7 +125,19 @@ def pick(
     configured_name: str,
     port: int,
     type_words: tuple[str, ...],
+    exclude_words: tuple[str, ...] = (),
 ) -> dict:
+    ignored: list[dict] = []
+    if exclude_words:
+        kept = []
+        for tunnel in tunnels:
+            tunnel_type = str(tunnel.get("tunnel_type") or "").lower()
+            if any(word in tunnel_type for word in exclude_words):
+                ignored.append(tunnel)
+            else:
+                kept.append(tunnel)
+        tunnels = kept
+
     if configured_name:
         named = [
             tunnel
@@ -152,11 +164,14 @@ def pick(
     if by_type:
         return by_type[0]
 
-    fail(
+    message = (
         f"no {label} tunnel found on this agent. Create one with local port {port} "
-        "in the playit dashboard, then re-run.\nTunnels on this agent:\n"
-        + describe(tunnels)
+        "in the playit dashboard, then re-run."
     )
+    if ignored:
+        message += "\nIgnored incompatible NetherNet tunnel(s):\n" + describe(ignored)
+    message += "\nTunnels on this agent:\n" + describe(tunnels)
+    fail(message)
 
 
 def export(key: str, value: str) -> None:
@@ -179,6 +194,7 @@ def main() -> int:
         configured_name=os.environ.get("PLAYIT_JAVA_TUNNEL", "").strip(),
         port=JAVA_PORT,
         type_words=("java",),
+        exclude_words=("nethernet",),
     )
     bedrock_tunnel = pick(
         tunnels,
@@ -186,6 +202,7 @@ def main() -> int:
         configured_name=os.environ.get("PLAYIT_BEDROCK_TUNNEL", "").strip(),
         port=BEDROCK_PORT,
         type_words=("bedrock",),
+        exclude_words=("nethernet",),
     )
 
     java_address = normalize(connect_address(java_tunnel), JAVA_PORT)
