@@ -8,21 +8,27 @@ needs two of them:
 - a Bedrock tunnel whose local port is 19132 (UDP)
 
 Tunnels are matched by name when `PLAYIT_JAVA_TUNNEL` / `PLAYIT_BEDROCK_TUNNEL`
-are set, then by local port, then by tunnel type. The resolved addresses are
-written to `$GITHUB_ENV` as `JAVA_ADDRESS` and `BEDROCK_ADDRESS`.
+are set, then by local port, then by tunnel type. Missing tunnels are created
+through the playit API (disable with `PLAYIT_AUTO_CREATE=false`). The resolved
+addresses are written to `$GITHUB_ENV` as `JAVA_ADDRESS` and `BEDROCK_ADDRESS`.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import time
 from typing import NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-API_URL = "https://api.playit.gg/v1/tunnels/list"
+API_BASE = "https://api.playit.gg/v1"
+LIST_URL = f"{API_BASE}/tunnels/list"
+CREATE_URL = f"{API_BASE}/tunnels/create"
+RUNDATA_URL = f"{API_BASE}/agents/rundata"
 JAVA_PORT = 25565
 BEDROCK_PORT = 19132
+CREATE_TIMEOUT = 90
 
 
 def fail(message: str) -> NoReturn:
@@ -30,10 +36,10 @@ def fail(message: str) -> NoReturn:
     raise SystemExit(1)
 
 
-def list_tunnels(secret: str) -> list[dict]:
+def api_post(url: str, secret: str, payload: dict) -> dict:
     request = Request(
-        API_URL,
-        data=b"{}",
+        url,
+        data=json.dumps(payload).encode("utf-8"),
         method="POST",
         headers={
             "Authorization": f"Agent-Key {secret}",
@@ -44,14 +50,29 @@ def list_tunnels(secret: str) -> list[dict]:
     )
     try:
         with urlopen(request, timeout=30) as response:
-            payload = json.load(response)
+            body = json.load(response)
     except HTTPError as exc:
-        fail(f"playit API returned HTTP {exc.code}: {exc.read()[:300]!r}")
+        detail = exc.read()[:500].decode("utf-8", "replace")
+        hint = ""
+        lowered = detail.lower()
+        if "port" in lowered and "limit" in lowered:
+            hint = (
+                " Delete the old 'Minecraft Bedrock' NetherNet tunnel at "
+                "https://playit.gg/account/tunnels and re-run."
+            )
+        fail(f"playit API returned HTTP {exc.code}: {detail}{hint}")
     except URLError as exc:
         fail(f"could not reach the playit API: {exc.reason}")
     except ValueError:
         fail("playit API returned invalid JSON")
 
+    if not isinstance(body, dict):
+        fail("playit API returned an unexpected response")
+    return body
+
+
+def list_tunnels(secret: str) -> list[dict]:
+    payload = api_post(LIST_URL, secret, {})
     if payload.get("status") != "success":
         fail(f"playit API error: {json.dumps(payload)[:500]}")
 
@@ -59,6 +80,16 @@ def list_tunnels(secret: str) -> list[dict]:
     if not isinstance(tunnels, list):
         fail("playit API response has no data.tunnels list")
     return tunnels
+
+
+def agent_id(secret: str) -> str:
+    payload = api_post(RUNDATA_URL, secret, {})
+    if payload.get("status") != "success":
+        fail(f"playit agent lookup failed: {json.dumps(payload)[:500]}")
+    value = str((payload.get("data") or {}).get("agent_id") or "").strip()
+    if not value:
+        fail("playit did not return an agent id; start the playit agent and re-run")
+    return value
 
 
 def local_port(tunnel: dict) -> int | None:
@@ -118,15 +149,14 @@ def describe(tunnels: list[dict]) -> str:
     return "\n".join(lines) or "  (none)"
 
 
-def pick(
+def find(
     tunnels: list[dict],
     *,
-    label: str,
     configured_name: str,
     port: int,
     type_words: tuple[str, ...],
     exclude_words: tuple[str, ...] = (),
-) -> dict:
+) -> tuple[dict | None, list[dict]]:
     ignored: list[dict] = []
     if exclude_words:
         kept = []
@@ -145,13 +175,11 @@ def pick(
             if str(tunnel.get("name") or "") == configured_name
         ]
         if len(named) == 1:
-            return named[0]
-        if len(named) > 1:
-            fail(f"multiple {label} tunnels are named {configured_name!r}")
+            return named[0], ignored
 
     by_port = [tunnel for tunnel in tunnels if local_port(tunnel) == port]
     if by_port:
-        return by_port[0]
+        return by_port[0], ignored
 
     by_type = [
         tunnel
@@ -162,16 +190,105 @@ def pick(
         )
     ]
     if by_type:
-        return by_type[0]
+        return by_type[0], ignored
+    return None, ignored
 
-    message = (
-        f"no {label} tunnel found on this agent. Create one with local port {port} "
-        "in the playit dashboard, then re-run."
+
+def create_tunnel(
+    secret: str,
+    *,
+    label: str,
+    name: str,
+    tunnel_type: str,
+    protocol: str,
+    port: int,
+) -> None:
+    agent = agent_id(secret)
+    payload = {
+        "name": name,
+        "tunnel_type": tunnel_type,
+        "port_type": protocol,
+        "port_count": 1,
+        "enabled": True,
+        "alloc": None,
+        "firewall_id": None,
+        "proxy_protocol": None,
+        "origin": {
+            "type": "agent",
+            "data": {
+                "agent_id": agent,
+                "local_ip": "127.0.0.1",
+                "local_port": port,
+            },
+        },
+    }
+    print(f"creating {label} tunnel {name!r} (local {protocol.upper()} {port})")
+    response = api_post(CREATE_URL, secret, payload)
+    if response.get("status") != "success":
+        fail(f"could not create the {label} tunnel: {json.dumps(response)[:500]}")
+    print(f"::notice title=playit::{label} tunnel created")
+
+
+def ensure_tunnel(
+    secret: str,
+    *,
+    label: str,
+    configured_name: str,
+    port: int,
+    type_words: tuple[str, ...],
+    tunnel_type: str,
+    protocol: str,
+    create_name: str,
+) -> dict:
+    tunnels = list_tunnels(secret)
+    found, ignored = find(
+        tunnels,
+        configured_name=configured_name,
+        port=port,
+        type_words=type_words,
+        exclude_words=("nethernet",),
     )
-    if ignored:
-        message += "\nIgnored incompatible NetherNet tunnel(s):\n" + describe(ignored)
-    message += "\nTunnels on this agent:\n" + describe(tunnels)
-    fail(message)
+    if found:
+        return found
+
+    auto_create = os.environ.get("PLAYIT_AUTO_CREATE", "true").strip().lower()
+    if auto_create in ("0", "false", "no", "off"):
+        message = (
+            f"no {label} tunnel found on this agent. Create one with local port "
+            f"{port} in the playit dashboard, then re-run."
+        )
+        if ignored:
+            message += "\nIgnored incompatible NetherNet tunnel(s):\n" + describe(ignored)
+        message += "\nTunnels on this agent:\n" + describe(tunnels)
+        fail(message)
+
+    create_tunnel(
+        secret,
+        label=label,
+        name=configured_name or create_name,
+        tunnel_type=tunnel_type,
+        protocol=protocol,
+        port=port,
+    )
+
+    deadline = time.time() + CREATE_TIMEOUT
+    while time.time() < deadline:
+        time.sleep(5)
+        tunnels = list_tunnels(secret)
+        found, _ = find(
+            tunnels,
+            configured_name=configured_name,
+            port=port,
+            type_words=type_words,
+            exclude_words=("nethernet",),
+        )
+        if found and connect_address(found):
+            return found
+
+    fail(
+        f"playit accepted the {label} tunnel but it has no public address yet. "
+        "Re-run the workflow in a minute; the tunnel stays on the agent."
+    )
 
 
 def export(key: str, value: str) -> None:
@@ -187,22 +304,25 @@ def main() -> int:
     if not secret:
         fail("PLAYIT_SECRET is missing. Add the playit agent secret to the repo.")
 
-    tunnels = list_tunnels(secret)
-    java_tunnel = pick(
-        tunnels,
+    java_tunnel = ensure_tunnel(
+        secret,
         label="Java (TCP)",
         configured_name=os.environ.get("PLAYIT_JAVA_TUNNEL", "").strip(),
         port=JAVA_PORT,
         type_words=("java",),
-        exclude_words=("nethernet",),
+        tunnel_type="minecraft-java",
+        protocol="tcp",
+        create_name="Minecraft Java",
     )
-    bedrock_tunnel = pick(
-        tunnels,
+    bedrock_tunnel = ensure_tunnel(
+        secret,
         label="Bedrock (UDP)",
         configured_name=os.environ.get("PLAYIT_BEDROCK_TUNNEL", "").strip(),
         port=BEDROCK_PORT,
         type_words=("bedrock",),
-        exclude_words=("nethernet",),
+        tunnel_type="minecraft-bedrock",
+        protocol="udp",
+        create_name="Minecraft Bedrock RakNet",
     )
 
     java_address = normalize(connect_address(java_tunnel), JAVA_PORT)

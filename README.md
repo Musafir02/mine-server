@@ -44,24 +44,26 @@ projects/mine/
 
 ### 1. playit tunnels (do chahiye)
 
-`PLAYIT_SECRET` repo secret pehle se hai. Tunnels banane ke liye:
+`PLAYIT_SECRET` repo secret pehle se hai. Workflow khud dono tunnels bana leta
+hai (Java TCP 25565 + Bedrock UDP 19132), to manual setup optional hai. Agar
+auto-create fail ho (account tunnel limit), to:
 
-1. Actions → **playit agent (tunnel setup)** → Run workflow (330 min).
-2. [playit.gg](https://playit.gg) dashboard → agent → **Add tunnel**:
+1. [playit.gg](https://playit.gg) dashboard → agent → **Add tunnel**:
    - **Minecraft Java** → local port **25565** (TCP)
    - **Minecraft Bedrock** → local port **19132** (UDP)
-3. Bedrock ke liye plain **Minecraft Bedrock** type lo, **"Minecraft Bedrock
+2. Bedrock ke liye plain **Minecraft Bedrock** type lo, **"Minecraft Bedrock
    Dedicated Server" (NetherNet)** nahi. Geyser tunnel ke through RakNet use
    karta hai.
-4. Purana **nethernet tunnel** (jo pehle BDS ke liye tha) dashboard se delete
+3. Purana **nethernet tunnel** (jo pehle BDS ke liye tha) dashboard se delete
    kar do. Woh `19132` use karta hai aur naye resolver se ignore hota hai, par
-   agent pe pada rehne se confusion aur port conflict hota hai.
-5. Tunnels create hone ke baad keep-alive workflow band ho sakta hai; server
+   agent pe pada rehne se confusion aur tunnel limit waste hota hai.
+4. Tunnels create hone ke baad keep-alive workflow band ho sakta hai; server
    workflow wahi agent khud start karta hai.
 
-Optional: tunnel names default se alag hain to repo **Variables** me
-`PLAYIT_JAVA_TUNNEL` aur `PLAYIT_BEDROCK_TUNNEL` set karo. Warna workflow local
-port (25565 / 19132) se match karta hai.
+Auto-create band karna ho to repo **Variables** me `PLAYIT_AUTO_CREATE=false`
+set karo. Tunnel names default se alag hain to `PLAYIT_JAVA_TUNNEL` aur
+`PLAYIT_BEDROCK_TUNNEL` set karo. Warna workflow local port (25565 / 19132) se
+match karta hai.
 
 ### 2. Backup PAT
 

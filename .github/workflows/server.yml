@@ -212,6 +212,7 @@ jobs:
           PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
           PLAYIT_JAVA_TUNNEL: ${{ vars.PLAYIT_JAVA_TUNNEL }}
           PLAYIT_BEDROCK_TUNNEL: ${{ vars.PLAYIT_BEDROCK_TUNNEL }}
+          PLAYIT_AUTO_CREATE: ${{ vars.PLAYIT_AUTO_CREATE }}
         run: python3 scripts/resolve_tunnels.py
 
       - name: Set up Python
