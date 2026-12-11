@@ -215,7 +215,14 @@ def create_tunnel(
     agent = agent_id(secret)
     payload = {
         "name": name,
-        "ports": {"type": f"custom-{protocol}", "details": port},
+        "protocol": {
+            "type": "raw-ports",
+            "details": {
+                "port_type": protocol,
+                "port_count": 1,
+                "software_description": f"Minecraft {protocol.upper()} server",
+            },
+        },
         "origin": {
             "type": "agent",
             "data": {
@@ -228,9 +235,11 @@ def create_tunnel(
                 },
             },
         },
+        "endpoint": {
+            "type": "region",
+            "details": {"region": "global", "port": None},
+        },
         "enabled": True,
-        "alloc": None,
-        "firewall_id": None,
     }
     print(f"creating {label} tunnel {name!r} (local {protocol.upper()} {port})")
     response = api_post(CREATE_URL, secret, payload)
