@@ -60,6 +60,13 @@ def api_post(url: str, secret: str, payload: dict) -> dict:
                 " Delete the old 'Minecraft Bedrock' NetherNet tunnel at "
                 "https://playit.gg/account/tunnels and re-run."
             )
+        if "readonly" in lowered or "read-only" in detail.lower():
+            hint = (
+                " The playit agent secret is read-only, so tunnels must be created "
+                "in the dashboard. Open https://playit.gg/account/tunnels and add "
+                "Minecraft Java (TCP 25565) and Minecraft Bedrock (UDP 19132), "
+                "then re-run."
+            )
         fail(f"playit API returned HTTP {exc.code}: {detail}{hint}")
     except URLError as exc:
         fail(f"could not reach the playit API: {exc.reason}")
